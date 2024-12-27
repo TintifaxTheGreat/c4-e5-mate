@@ -12,8 +12,9 @@ categories = ["games"]
 
 [dependencies]
 chess = "3.2"
-timer = "0.2"
-chrono = "0.4"
+hashbrown = "0.15"
+# timer = "0.2"
+# chrono = "0.4"
 log = { version = "0.4", features = ["release_max_level_off"] }
 simple-logging = "2.0"
 
