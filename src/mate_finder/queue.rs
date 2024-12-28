@@ -2,12 +2,17 @@ use chess::Board;
 
 struct Node {
     board: Board,
+    ply: usize,
     next: Option<Box<Node>>,
 }
 
 impl Node {
-    fn new(board: Board) -> Self {
-        Self { board, next: None }
+    fn new(board: Board, ply: usize) -> Self {
+        Self {
+            board,
+            next: None,
+            ply,
+        }
     }
 }
 
@@ -29,8 +34,8 @@ impl Queue {
         self.head.is_some()
     }
 
-    pub fn add(&mut self, board: Board) {
-        let node = Box::into_raw(Box::new(Node::new(board)));
+    pub fn add(&mut self, board: Board, ply: usize) {
+        let node = Box::into_raw(Box::new(Node::new(board, ply)));
         unsafe {
             (*node).next = None;
             match self.tail {
@@ -45,13 +50,13 @@ impl Queue {
         }
     }
 
-    pub fn remove(&mut self) -> Option<Board> {
+    pub fn remove(&mut self) -> Option<(Board, usize)> {
         self.head.take().map(|mut node| {
             self.head = node.next.take();
             if self.head.is_none() {
                 self.tail = None;
             }
-            node.board
+            (node.board, node.ply)
         })
     }
 
