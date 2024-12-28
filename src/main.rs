@@ -6,8 +6,9 @@ fn main() {
     match simple_logging::log_to_file("c4-e5-mate.log", LevelFilter::Info) {
         Ok(_) => {
             info!("Startup completed.");
-            // let fen = "n2Bqk2/5p1p/Q4KP1/p7/8/8/8/8 w - - 0 1";
-            let fen = "4r1rk/5K1b/7R/R7/8/8/8/8 w - - 0 1";
+            //let fen = "Q7/5p2/5P1p/5PPN/6Pk/4N1Rp/7P/6K1 w - - 0 1";
+            //let fen = "8/4P1K1/4k3/Q3N3/8/2P5/5B2/8 w - - 0 1";
+            let fen = "8/1N2N3/2r5/3qp2R/QP2kp1K/5R2/6B1/6B1 w - - 0 1";
             let mut position = Position::new(fen.to_string(), 3);
             position.analyse();
             let mate_moves = position.get_solutions();

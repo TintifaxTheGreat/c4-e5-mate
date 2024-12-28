@@ -2,7 +2,7 @@ use chess::ChessMove;
 use std::fmt::Display;
 
 #[derive(PartialEq, Debug, Clone)]
-pub struct Solution(pub Option<Vec<ChessMove>>); // TODO consider move to test module
+pub struct Solution(pub Option<Vec<ChessMove>>);
 
 impl Display for Solution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -26,14 +26,12 @@ pub struct Solutions(pub Vec<Solution>);
 
 impl Display for Solutions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            self.0
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<String>>()
-                .join(" \n")
-        )
+        let mut converted_items = self
+            .0
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<String>>();
+        converted_items.sort();
+        write!(f, "{}", converted_items.join("\n"))
     }
 }

@@ -1,6 +1,6 @@
-* Consider colors
-* Implement forced mate algo
-* Consider search depth
-* Memoriy saving queue
-* Report all mate solutions back
-* Sort solutions in test module
+* Memory saving queue
+* Parallelise
+* Optimise
+* More tests
+* Move tests to unit tests
+

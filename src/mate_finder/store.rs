@@ -37,11 +37,21 @@ impl Store {
         }
     }
 
-    // will return true if the child count is 0
+    // will decrement the count and return true if the child count is > 0
     pub fn decrement_child_count(&mut self, key: u64) -> bool {
         if let Some(entry) = self.h.get_mut(&key) {
-            entry.child_count -= 1;
-            return entry.child_count == 0;
+            if entry.child_count > 0 {
+                // remove this
+                entry.child_count -= 1;
+            }
+            return entry.child_count > 0;
+        }
+        false
+    }
+
+    pub fn is_child_count_greater_than_zero(&self, key: u64) -> bool {
+        if let Some(entry) = self.h.get(&key) {
+            return entry.child_count > 0;
         }
         false
     }
