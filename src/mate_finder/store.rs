@@ -1,9 +1,16 @@
 use chess::ChessMove;
 use hashbrown::HashMap;
 
+#[derive(Clone)]
+pub struct Entry {
+    pub omv: Option<ChessMove>,
+    pub previous_hash: u64,
+    pub child_count: usize,
+}
+
 #[derive(Default)]
 pub struct Store {
-    h: HashMap<u64, (Option<ChessMove>, u64)>,
+    h: HashMap<u64, Entry>,
 }
 
 impl Store {
@@ -16,11 +23,41 @@ impl Store {
         self.h.contains_key(&key)
     }
 
-    pub fn insert(&mut self, key: u64, value: (Option<ChessMove>, u64)) {
+    pub fn insert(&mut self, key: u64, value: Entry) {
         self.h.insert(key, value);
     }
 
-    pub fn retreive(&self, key: u64) -> Option<(Option<ChessMove>, u64)> {
-        self.h.get(&key).cloned()
+    pub fn retreive(&self, key: u64) -> Option<Entry> {
+        self.h.get(&key).cloned() // TODO: Check if this is correct
+    }
+
+    pub fn update_child_count(&mut self, key: u64, count: usize) {
+        if let Some(entry) = self.h.get_mut(&key) {
+            entry.child_count = count;
+        }
+    }
+
+    pub fn decrement_child_count(&mut self, key: u64) {
+        //TODO we could do this in one step
+        if let Some(entry) = self.h.get_mut(&key) {
+            entry.child_count -= 1;
+        }
+    }
+
+    pub fn is_child_count_greater_than_zero(&self, key: u64) -> bool {
+        if let Some(entry) = self.h.get(&key) {
+            return entry.child_count > 0;
+        }
+        false
+    }
+
+    pub fn set_child_count_zero(&mut self, key: u64) {
+        if let Some(entry) = self.h.get_mut(&key) {
+            entry.child_count = 0;
+        }
+    }
+
+    pub fn get_size(&self) -> usize {
+        self.h.len()
     }
 }

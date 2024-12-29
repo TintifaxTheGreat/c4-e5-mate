@@ -1,10 +1,10 @@
 use chess::ChessMove;
 use std::fmt::Display;
 
-#[derive(PartialEq, Debug)]
-pub struct ChessMoves(pub Option<Vec<ChessMove>>); // TODO consider move to test module
+#[derive(PartialEq, Debug, Clone)]
+pub struct Solution(pub Option<Vec<ChessMove>>);
 
-impl Display for ChessMoves {
+impl Display for Solution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
             Some(moves) => write!(
@@ -18,5 +18,20 @@ impl Display for ChessMoves {
             ),
             None => write!(f, "No moves"),
         }
+    }
+}
+
+#[derive(PartialEq, Debug, Clone)]
+pub struct Solutions(pub Vec<Solution>);
+
+impl Display for Solutions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut converted_items = self
+            .0
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<String>>();
+        converted_items.sort();
+        write!(f, "{}", converted_items.join("\n"))
     }
 }
