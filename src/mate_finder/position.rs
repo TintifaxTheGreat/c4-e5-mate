@@ -70,12 +70,20 @@ impl Position {
                 Some(m) => {
                     moves.push(m);
                     hash = entry.previous_hash;
+
+                    // TODO optimise all of this
                     if opponents_turn {
-                        println!("Move / Hash: {:?} / {}", m.to_string(), hash);
-                        if self.store.decrement_child_count(hash) {
+                        self.store.decrement_child_count(hash);
+                        if self.store.is_child_count_greater_than_zero(hash) {
                             self.partials.push(h);
-                            break;
+                            return;
                         }
+                    } else {
+                        if !self.store.is_child_count_greater_than_zero(hash) {
+                            self.partials.push(h);
+                            return;
+                        }
+                        self.store.set_child_count_zero(hash);
                     }
                 }
                 None => {
@@ -125,7 +133,6 @@ impl Position {
                 board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
                 next_hash = *unsafe { &next_board.as_ptr().as_ref().unwrap().get_hash() };
                 if !self.store.contains(next_hash) {
-                    // TODO what about permutations?
                     self.store.insert(
                         next_hash,
                         Entry {
@@ -141,7 +148,7 @@ impl Position {
     }
 
     pub fn get_solutions(&mut self) -> Solutions {
-        self.find_partials(); //TODO: We need this
+        self.find_partials();
         self.solutions.clone()
     }
 }
@@ -208,12 +215,40 @@ mod tests {
         let mate_moves = position.get_solutions();
         assert_eq!(mate_moves.to_string(), "e4e8, d8e8, e1e8");
 
-        /*
-        let fen = " 0 1";
-        let mut position = Position::new(fen.to_string(), 7);
+        let fen = "8/6pr/6Pk/pN5P/7K/8/8/8 w - - 0 1";
+        let mut position = Position::new(fen.to_string(), 3);
         position.analyse();
         let mate_moves = position.get_solutions();
-        assert_eq!(mate_moves.to_string(), "e4e8, d8e8, e1e8");
-        */
+        assert_eq!(
+            mate_moves.to_string(),
+            "b5d4, a5a4, d4f5\nb5d4, h7h8, d4f5\nb5d6, a5a4, d6f7\nb5d6, h7h8, d6f7"
+        );
+
+        let fen = "8/1N2N3/2r5/3qp2R/QP2kp1K/5R2/6B1/6B1 w - - 0 1";
+        let mut position = Position::new(fen.to_string(), 3);
+        position.analyse();
+        let mate_moves = position.get_solutions();
+        assert_eq!(
+            mate_moves.to_string(),
+            "a4a8, c6a6, b7c5\na4a8, c6b6, b7c5\na4a8, c6c1, b7d6\na4a8, c6c2, b7d6\na4a8, c6c3, b7d6\na4a8, c6c4, b7d6\na4a8, c6c5, b7c5\na4a8, c6c5, b7d6\na4a8, c6c7, b7d6\na4a8, c6c8, b7d6\na4a8, c6d6, b7c5\na4a8, c6d6, b7d6\na4a8, c6e6, b7c5\na4a8, c6f6, b7c5\na4a8, c6g6, b7c5\na4a8, c6h6, b7c5\na4a8, d5a2, b7c5\na4a8, d5a2, b7d6\na4a8, d5a5, b7d6\na4a8, d5b3, b7c5\na4a8, d5b3, b7d6\na4a8, d5b5, b7d6\na4a8, d5c4, b7d6\na4a8, d5c5, b7c5\na4a8, d5d1, b7c5\na4a8, d5d2, b7c5\na4a8, d5d3, b7c5\na4a8, d5d4, f3e3\na4a8, d5d6, b7d6\na4a8, d5d7, b7c5\na4a8, d5d8, b7c5\na4a8, d5e6, b7c5\na4a8, d5f7, b7c5\na4a8, d5f7, b7d6\na4a8, d5g8, b7c5\na4a8, d5g8, b7d6"
+        );
+
+        let fen = "Q7/5p2/5P1p/5PPN/6Pk/4N1Rp/7P/6K1 w - - 0 1";
+        let mut position = Position::new(fen.to_string(), 5);
+        position.analyse();
+        let mate_moves = position.get_solutions();
+        assert_eq!(
+            mate_moves.to_string(),
+            "a8h1, h4g5, e3g2, h3g2, h2h4\na8h1, h6g5, h1g2, h3g2, e3g2"
+        );
+
+        let fen = "3r4/pR2N3/2pkb3/5p2/8/2B5/qP3PPP/4R1K1 w - - 1 0";
+        let mut position = Position::new(fen.to_string(), 5);
+        position.analyse();
+        let mate_moves = position.get_solutions();
+        assert_eq!(
+            mate_moves.to_string(),
+            "c3e5, d6c5, e1c1, a2c4, b2b4\nc3e5, d6c5, e1c1, e6c4, b2b4"
+        );
     }
 }
