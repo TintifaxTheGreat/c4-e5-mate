@@ -6,6 +6,7 @@ pub struct Entry {
     pub omv: Option<ChessMove>,
     pub previous_hash: u64,
     pub child_count: usize,
+    pub depth: usize,
 }
 
 #[derive(Default)]
@@ -21,6 +22,16 @@ impl Store {
 
     pub fn contains(&self, key: u64) -> bool {
         self.h.contains_key(&key)
+    }
+
+    pub fn update_if_lower_depth(&mut self, key: u64, depth: usize) -> bool {
+        if let Some(entry) = self.h.get_mut(&key) {
+            if entry.depth < depth {
+                return false;
+            }
+            return true;
+        }
+        false
     }
 
     pub fn insert(&mut self, key: u64, value: Entry) {

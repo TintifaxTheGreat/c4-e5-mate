@@ -1,6 +1,6 @@
+use super::constants::*;
 use super::store::{Entry, Store};
 use super::types::{Solution, Solutions};
-use super::{constants::*, queue::Queue};
 use chess::{Board, BoardStatus, MoveGen};
 use std::mem;
 use std::str::FromStr;
@@ -9,7 +9,6 @@ pub struct Position {
     pub max_ply: usize,
     pub board: Board,
     store: Store,
-    queue: Queue,
     solutions: Solutions,
     partials: Vec<u64>,
 }
@@ -22,7 +21,6 @@ impl Position {
                 max_ply,
                 board,
                 store: Store::new(),
-                queue: Queue::new(),
                 solutions: Solutions(Vec::new()),
                 partials: Vec::new(),
             },
@@ -30,15 +28,14 @@ impl Position {
         }
     }
 
-    fn nmax(&mut self, previous_board: Board, depth: usize, own_play: bool) -> bool {
-        let mut result = false;
+    fn nmax(&mut self, previous_board: Board, depth: usize) {
         let previous_hash = previous_board.get_hash();
 
         if depth == 0 {
             if previous_board.status() == BoardStatus::Checkmate {
                 self.find_moves(previous_hash);
             }
-            return true;
+            return;
         }
         let mut next_board = mem::MaybeUninit::<Board>::uninit();
         let moves = MoveGen::new_legal(&previous_board);
@@ -46,19 +43,19 @@ impl Position {
         moves.for_each(|mv| {
             previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
             let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
-            if !self.store.contains(new_hash) {
+            if !self.store.update_if_lower_depth(new_hash, depth) {
                 self.store.insert(
                     new_hash,
                     Entry {
                         omv: Some(mv),
                         previous_hash,
                         child_count: 0,
+                        depth,
                     },
                 );
-                result = self.nmax(unsafe { *next_board.as_ptr() }, depth - 1, !own_play);
+                self.nmax(unsafe { *next_board.as_ptr() }, depth - 1);
             }
         });
-        result
     }
 
     pub fn analyse_2(&mut self) {
@@ -68,9 +65,10 @@ impl Position {
                 omv: None,
                 previous_hash: 0,
                 child_count: 0,
+                depth: self.max_ply + 1,
             },
         );
-        let is_mate: bool = self.nmax(self.board, self.max_ply, true);
+        self.nmax(self.board, self.max_ply);
     }
 
     fn find_partials(&mut self) {
@@ -138,60 +136,8 @@ impl Position {
         }
     }
 
-    pub fn analyse(&mut self) {
-        self.store.insert(
-            self.board.get_hash(),
-            Entry {
-                omv: None,
-                previous_hash: 0,
-                child_count: 0,
-            },
-        );
-        self.queue.add(self.board, 0);
-
-        let mut board: Board;
-        let mut hash: u64;
-        let mut ply: usize;
-        let mut next_board = mem::MaybeUninit::<Board>::uninit();
-        let mut next_hash: u64;
-
-        while self.queue.is_populated() {
-            (board, ply) = self.queue.remove().unwrap();
-            hash = board.get_hash();
-
-            if ply == self.max_ply {
-                if board.status() == BoardStatus::Checkmate {
-                    self.find_moves(hash);
-                }
-                continue;
-            }
-
-            if ply > self.max_ply {
-                panic!("Max ply exceeded");
-            }
-
-            let moves = MoveGen::new_legal(&board);
-            self.store.update_child_count(hash, moves.len());
-            for mv in moves {
-                board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
-                next_hash = unsafe { next_board.assume_init_ref().get_hash() };
-                if !self.store.contains(next_hash) {
-                    self.store.insert(
-                        next_hash,
-                        Entry {
-                            omv: Some(mv),
-                            previous_hash: hash,
-                            child_count: 0,
-                        },
-                    );
-                    self.queue.add(unsafe { *next_board.as_mut_ptr() }, ply + 1);
-                }
-            }
-        }
-    }
-
     pub fn get_solutions(&mut self) -> Solutions {
-        self.find_partials(); // TODO need this
+        self.find_partials();
         self.solutions.clone()
     }
 }
@@ -202,7 +148,6 @@ impl Default for Position {
             max_ply: DEFAULT_MAX_PLY,
             board: Board::default(),
             store: Store::default(),
-            queue: Queue::default(),
             solutions: Solutions(Vec::default()),
             partials: Vec::default(),
         }
