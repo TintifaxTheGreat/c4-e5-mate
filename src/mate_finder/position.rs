@@ -30,6 +30,49 @@ impl Position {
         }
     }
 
+    fn nmax(&mut self, previous_board: Board, depth: usize, own_play: bool) -> bool {
+        let mut result = false;
+        let previous_hash = previous_board.get_hash();
+
+        if depth == 0 {
+            if previous_board.status() == BoardStatus::Checkmate {
+                self.find_moves(previous_hash);
+            }
+            return true;
+        }
+        let mut next_board = mem::MaybeUninit::<Board>::uninit();
+        let moves = MoveGen::new_legal(&previous_board);
+        self.store.update_child_count(previous_hash, moves.len());
+        moves.for_each(|mv| {
+            previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
+            let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
+            if !self.store.contains(new_hash) {
+                self.store.insert(
+                    new_hash,
+                    Entry {
+                        omv: Some(mv),
+                        previous_hash,
+                        child_count: 0,
+                    },
+                );
+                result = self.nmax(unsafe { *next_board.as_ptr() }, depth - 1, !own_play);
+            }
+        });
+        result
+    }
+
+    pub fn analyse_2(&mut self) {
+        self.store.insert(
+            self.board.get_hash(),
+            Entry {
+                omv: None,
+                previous_hash: 0,
+                child_count: 0,
+            },
+        );
+        let is_mate: bool = self.nmax(self.board, self.max_ply, true);
+    }
+
     fn find_partials(&mut self) {
         let mut entry: Entry;
         let mut hash: u64;
@@ -131,7 +174,7 @@ impl Position {
             self.store.update_child_count(hash, moves.len());
             for mv in moves {
                 board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
-                next_hash = *unsafe { &next_board.as_ptr().as_ref().unwrap().get_hash() };
+                next_hash = unsafe { next_board.assume_init_ref().get_hash() };
                 if !self.store.contains(next_hash) {
                     self.store.insert(
                         next_hash,
@@ -148,7 +191,7 @@ impl Position {
     }
 
     pub fn get_solutions(&mut self) -> Solutions {
-        self.find_partials();
+        self.find_partials(); // TODO need this
         self.solutions.clone()
     }
 }
