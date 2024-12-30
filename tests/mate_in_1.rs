@@ -23,7 +23,7 @@ static TEST_RESOURCE: &[&str] = &[
 fn test_mate_in_1(i: usize) {
     let str: Vec<&str> = TEST_RESOURCE[i].split(";").collect();
     let mut p = Position::new(str[0].to_string(), 1);
-    p.analyse_2();
+    p.analyse();
     let r = p.get_solutions();
     assert_eq!(r.to_string(), str[1].to_string());
 }

@@ -9,9 +9,9 @@ fn main() {
             //let fen = "r1b3rk/p5qp/1p1p4/2pPpp2/1PP2n1b/PRN1BPn1/2Q3PP/1N1R1BK1 b - - 0 1"; // killed
             let fen = "B7/1N6/2r5/Q7/2k5/4P3/2K5/8 w - - 0 1"; // Mate in 4, simple
             let time_start = time::Instant::now();
-            let mut position = Position::new(fen.to_string(), 5);
+            let mut position = Position::new(fen.to_string(), 7);
 
-            position.analyse_2();
+            position.analyse();
             let mate_moves = position.get_solutions();
             let elapsed = time_start.elapsed();
             println!("Mate moves:\n{:}", mate_moves);

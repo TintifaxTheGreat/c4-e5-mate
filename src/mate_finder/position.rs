@@ -11,6 +11,7 @@ pub struct Position {
     store: Store,
     solutions: Solutions,
     partials: Vec<u64>,
+    mate_positions: Vec<u64>,
 }
 
 impl Position {
@@ -23,9 +24,23 @@ impl Position {
                 store: Store::new(),
                 solutions: Solutions(Vec::new()),
                 partials: Vec::new(),
+                mate_positions: Vec::new(),
             },
             Err(_) => panic!("FEN not valid"),
         }
+    }
+
+    pub fn analyse(&mut self) {
+        self.store.insert(
+            self.board.get_hash(),
+            Entry {
+                omv: None,
+                previous_hash: 0,
+                child_count: 0,
+                depth: self.max_ply + 1,
+            },
+        );
+        self.nmax(self.board, self.max_ply);
     }
 
     fn nmax(&mut self, previous_board: Board, depth: usize) {
@@ -33,7 +48,7 @@ impl Position {
 
         if depth == 0 {
             if previous_board.status() == BoardStatus::Checkmate {
-                self.find_moves(previous_hash);
+                self.mate_positions.push(previous_hash);
             }
             return;
         }
@@ -58,20 +73,14 @@ impl Position {
         });
     }
 
-    pub fn analyse_2(&mut self) {
-        self.store.insert(
-            self.board.get_hash(),
-            Entry {
-                omv: None,
-                previous_hash: 0,
-                child_count: 0,
-                depth: self.max_ply + 1,
-            },
-        );
-        self.nmax(self.board, self.max_ply);
+    fn collect_mate_positions(&mut self) {
+        let mate_positions: Vec<u64> = self.mate_positions.clone();
+        mate_positions.iter().for_each(|h| {
+            self.find_moves(*h);
+        });
     }
 
-    fn find_partials(&mut self) {
+    fn collect_partials(&mut self) {
         let mut entry: Entry;
         let mut hash: u64;
         for h in self.partials.iter() {
@@ -137,7 +146,8 @@ impl Position {
     }
 
     pub fn get_solutions(&mut self) -> Solutions {
-        self.find_partials();
+        self.collect_mate_positions();
+        self.collect_partials();
         self.solutions.clone()
     }
 }
@@ -150,6 +160,7 @@ impl Default for Position {
             store: Store::default(),
             solutions: Solutions(Vec::default()),
             partials: Vec::default(),
+            mate_positions: Vec::default(),
         }
     }
 }
