@@ -35,7 +35,6 @@ impl Position {
             self.board.get_hash(),
             Entry {
                 omv: None,
-                previous_hash: 0,
                 child_count: 0,
                 depth: self.max_ply + 1,
             },
@@ -64,12 +63,14 @@ impl Position {
                 mv, depth, new_hash
             );
 
-            if !self.store.update_if_lower_depth(new_hash, depth) {
+            if !self
+                .store
+                .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
+            {
                 self.store.insert(
                     new_hash,
                     Entry {
-                        omv: Some(mv),
-                        previous_hash,
+                        omv: Some(vec![(mv, previous_hash)]),
                         child_count: 0,
                         depth,
                     },
@@ -90,7 +91,7 @@ impl Position {
         });
     }
 
-    fn collect_partials(&mut self) {
+    /*fn collect_partials(&mut self) {
         let mut entry: Entry;
         let mut hash: u64;
         for h in self.partials.iter() {
@@ -116,20 +117,14 @@ impl Position {
                 }
             }
         }
-    }
+    } */
 
-    fn find_moves(&mut self, h: u64) {
-        let mut moves = Vec::new();
-        let mut entry: Entry;
-        let mut opponents_turn = true;
-        let mut hash = h; //TODO optimise this
-        loop {
-            opponents_turn = !opponents_turn;
-            entry = self.store.retreive(hash).unwrap();
-            match entry.omv {
-                Some(m) => {
-                    moves.push(m);
-                    hash = entry.previous_hash;
+    fn find_moves_detail(&mut self, moves: &mut Vec<ChessMove>, h: u64, opponents_turn: bool) {
+        let entry = self.store.retreive(h).unwrap();
+        match entry.omv {
+            Some(omv) => {
+                for (mv, hash) in omv {
+                    moves.push(mv);
 
                     // TODO optimise all of this
                     if opponents_turn {
@@ -148,20 +143,25 @@ impl Position {
                         }
                         self.store.set_child_count_zero(hash);
                     }
-                    println!("Down");
+                    self.find_moves_detail(moves, hash, !opponents_turn);
                 }
-                None => {
-                    moves.reverse();
-                    self.solutions.0.push(ChessMoves(Some(moves)));
-                    return;
-                }
+            }
+            None => {
+                moves.reverse();
+                self.solutions.0.push(ChessMoves(Some(moves.to_vec())));
+                return;
             }
         }
     }
 
+    fn find_moves(&mut self, h: u64) {
+        let mut moves: Vec<ChessMove> = Vec::new();
+        self.find_moves_detail(&mut moves, h, false);
+    }
+
     pub fn get_solutions(&mut self) -> ChessLines {
         self.collect_mate_positions();
-        self.collect_partials();
+        //self.collect_partials();
         self.solutions.clone()
     }
 }

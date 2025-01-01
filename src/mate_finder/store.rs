@@ -3,8 +3,7 @@ use hashbrown::HashMap;
 
 #[derive(Clone)]
 pub struct Entry {
-    pub omv: Option<ChessMove>,
-    pub previous_hash: u64,
+    pub omv: Option<Vec<(ChessMove, u64)>>,
     pub child_count: usize,
     pub depth: usize,
 }
@@ -24,10 +23,18 @@ impl Store {
         self.h.contains_key(&key)
     }
 
-    pub fn update_if_lower_depth(&mut self, key: u64, depth: usize) -> bool {
+    pub fn contains_higher_or_equal_depth(
+        &mut self,
+        key: u64,
+        depth: usize,
+        mv: ChessMove,
+        hash: u64,
+    ) -> bool {
         if let Some(entry) = self.h.get_mut(&key) {
             if entry.depth < depth {
                 return false;
+            } else if entry.depth == depth {
+                entry.omv.as_mut().unwrap().push((mv, hash));
             }
             return true;
         }
