@@ -21,6 +21,8 @@ static TEST_RESOURCE: &[&str] = &[
     "8/1N2N3/2r5/3qp2R/QP2kp1K/5R2/6B1/6B1 w - - 0 1;a4a8, c6a6, b7c5\na4a8, c6b6, b7c5\na4a8, c6c1, b7d6\na4a8, c6c2, b7d6\na4a8, c6c3, b7d6\na4a8, c6c4, b7d6\na4a8, c6c5, b7c5\na4a8, c6c5, b7d6\na4a8, c6c7, b7d6\na4a8, c6c8, b7d6\na4a8, c6d6, b7c5\na4a8, c6d6, b7d6\na4a8, c6e6, b7c5\na4a8, c6f6, b7c5\na4a8, c6g6, b7c5\na4a8, c6h6, b7c5\na4a8, d5a2, b7c5\na4a8, d5a2, b7d6\na4a8, d5a5, b7d6\na4a8, d5b3, b7c5\na4a8, d5b3, b7d6\na4a8, d5b5, b7d6\na4a8, d5c4, b7d6\na4a8, d5c5, b7c5\na4a8, d5d1, b7c5\na4a8, d5d2, b7c5\na4a8, d5d3, b7c5\na4a8, d5d4, f3e3\na4a8, d5d6, b7d6\na4a8, d5d7, b7c5\na4a8, d5d8, b7c5\na4a8, d5e6, b7c5\na4a8, d5f7, b7c5\na4a8, d5f7, b7d6\na4a8, d5g8, b7c5\na4a8, d5g8, b7d6",
     "r3k3/B5P1/1P1P1P2/3PpK2/8/8/6B1/8 w - - 0 1;f5e6, a8a7, g7g8q\nf5e6, a8a7, g7g8r\nf5e6, a8b8, g7g8q\nf5e6, a8b8, g7g8r\nf5e6, a8c8, g7g8q\nf5e6, a8c8, g7g8r\nf5e6, a8d8, f6f7\nf5e6, a8d8, g7g8q\nf5e6, a8d8, g7g8r\nf5e6, e5e4, g7g8q\nf5e6, e5e4, g7g8r\nf5e6, e8d8, g7g8q\nf5e6, e8d8, g7g8r",
     "r3k3/B5P1/1P1P1P2/3PpK2/8/8/6B1/8 w q e6 0 1;d5e6, a8a7, g7g8q\nd5e6, a8a7, g7g8r\nd5e6, a8b8, g7g8q\nd5e6, a8b8, g7g8r\nd5e6, a8c8, g7g8q\nd5e6, a8c8, g7g8r\nd5e6, a8d8, f6f7\nd5e6, a8d8, g7g8q\nd5e6, a8d8, g7g8r\nd5e6, e8c8, b6b7\nd5e6, e8d8, g7g8q\nd5e6, e8d8, g7g8r",
+    "K3Nk2/PP2p3/4Q3/8/8/8/8/8 w - - 0 1;b7b8n, f8e8, e6g8",
+    "8/3Q4/k7/8/1P6/1K6/8/8 w - - 4 3;d7c7, a6b5, c7b7",
 ];
 
 #[test_case(0)]
@@ -31,6 +33,8 @@ static TEST_RESOURCE: &[&str] = &[
 #[test_case(5)]
 #[test_case(6)]
 #[test_case(7)]
+#[test_case(8)]
+#[test_case(9)]
 
 fn test_mate_in_2(i: usize) {
     let str: Vec<&str> = TEST_RESOURCE[i].split(";").collect();

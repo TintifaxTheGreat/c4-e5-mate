@@ -1,7 +1,7 @@
 use super::constants::*;
 use super::store::{Entry, Store};
-use super::types::{Solution, Solutions};
-use chess::{Board, BoardStatus, MoveGen};
+use super::types::{ChessLines, ChessMoves, Helper};
+use chess::{Board, BoardStatus, ChessMove, MoveGen};
 use std::mem;
 use std::str::FromStr;
 
@@ -9,7 +9,7 @@ pub struct Position {
     pub max_ply: usize,
     pub board: Board,
     store: Store,
-    solutions: Solutions,
+    solutions: ChessLines,
     partials: Vec<u64>,
     mate_positions: Vec<u64>,
 }
@@ -22,7 +22,7 @@ impl Position {
                 max_ply,
                 board,
                 store: Store::new(),
-                solutions: Solutions(Vec::new()),
+                solutions: ChessLines(Vec::new()),
                 partials: Vec::new(),
                 mate_positions: Vec::new(),
             },
@@ -48,16 +48,22 @@ impl Position {
 
         if depth == 0 {
             if previous_board.status() == BoardStatus::Checkmate {
+                println!("Mate: {:?}", previous_hash);
                 self.mate_positions.push(previous_hash);
             }
             return;
         }
         let mut next_board = mem::MaybeUninit::<Board>::uninit();
-        let moves = MoveGen::new_legal(&previous_board);
+        let moves = MoveGen::new_legal(&previous_board); // TODO filter in last level on checks, only
         self.store.update_child_count(previous_hash, moves.len());
         moves.for_each(|mv| {
             previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
             let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
+            println!(
+                "Analysing move {:} at depth {:}, Hash {:}",
+                mv, depth, new_hash
+            );
+
             if !self.store.update_if_lower_depth(new_hash, depth) {
                 self.store.insert(
                     new_hash,
@@ -67,6 +73,10 @@ impl Position {
                         child_count: 0,
                         depth,
                     },
+                );
+                println!(
+                    "Inserting move {:} at depth {:}, Hash {:}",
+                    mv, depth, new_hash
                 );
                 self.nmax(unsafe { *next_board.as_ptr() }, depth - 1);
             }
@@ -100,7 +110,7 @@ impl Position {
                     }
                     None => {
                         moves.reverse();
-                        self.solutions.0.push(Solution(Some(moves)));
+                        self.solutions.0.push(ChessMoves(Some(moves)));
                         break;
                     }
                 }
@@ -126,26 +136,30 @@ impl Position {
                         self.store.decrement_child_count(hash);
                         if self.store.is_child_count_greater_than_zero(hash) {
                             self.partials.push(h);
+                            println!("Partial: {:}", Helper::print_moves(&moves));
                             return;
                         }
                     } else {
                         if !self.store.is_child_count_greater_than_zero(hash) {
                             self.partials.push(h);
+                            println!("Partial_: {:?}", h);
+                            println!("Partial: {:}", Helper::print_moves(&moves));
                             return;
                         }
                         self.store.set_child_count_zero(hash);
                     }
+                    println!("Down");
                 }
                 None => {
                     moves.reverse();
-                    self.solutions.0.push(Solution(Some(moves)));
+                    self.solutions.0.push(ChessMoves(Some(moves)));
                     return;
                 }
             }
         }
     }
 
-    pub fn get_solutions(&mut self) -> Solutions {
+    pub fn get_solutions(&mut self) -> ChessLines {
         self.collect_mate_positions();
         self.collect_partials();
         self.solutions.clone()
@@ -158,7 +172,7 @@ impl Default for Position {
             max_ply: DEFAULT_MAX_PLY,
             board: Board::default(),
             store: Store::default(),
-            solutions: Solutions(Vec::default()),
+            solutions: ChessLines(Vec::default()),
             partials: Vec::default(),
             mate_positions: Vec::default(),
         }

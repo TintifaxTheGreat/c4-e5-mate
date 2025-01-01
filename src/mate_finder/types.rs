@@ -2,9 +2,9 @@ use chess::ChessMove;
 use std::fmt::Display;
 
 #[derive(PartialEq, Debug, Clone)]
-pub struct Solution(pub Option<Vec<ChessMove>>);
+pub struct ChessMoves(pub Option<Vec<ChessMove>>);
 
-impl Display for Solution {
+impl Display for ChessMoves {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
             Some(moves) => write!(
@@ -22,9 +22,9 @@ impl Display for Solution {
 }
 
 #[derive(PartialEq, Debug, Clone)]
-pub struct Solutions(pub Vec<Solution>);
+pub struct ChessLines(pub Vec<ChessMoves>);
 
-impl Display for Solutions {
+impl Display for ChessLines {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut converted_items = self
             .0
@@ -33,5 +33,17 @@ impl Display for Solutions {
             .collect::<Vec<String>>();
         converted_items.sort();
         write!(f, "{}", converted_items.join("\n"))
+    }
+}
+
+pub struct Helper {}
+
+impl Helper {
+    pub fn print_moves(moves: &Vec<ChessMove>) -> String {
+        moves
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<String>>()
+            .join(", ")
     }
 }
