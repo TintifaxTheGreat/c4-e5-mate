@@ -3,9 +3,9 @@ use hashbrown::HashMap;
 
 #[derive(Clone)]
 pub struct Entry {
-    pub omv: Option<ChessMove>,
-    pub previous_hash: u64,
+    pub omv: Option<Vec<(ChessMove, u64)>>,
     pub child_count: usize,
+    pub depth: usize,
 }
 
 #[derive(Default)]
@@ -21,6 +21,26 @@ impl Store {
 
     pub fn contains(&self, key: u64) -> bool {
         self.h.contains_key(&key)
+    }
+
+    pub fn contains_higher_or_equal_depth(
+        &mut self,
+        key: u64,
+        depth: usize,
+        mv: ChessMove,
+        hash: u64,
+    ) -> bool {
+        match self.h.get_mut(&key) {
+            Some(entry) => match entry.depth {
+                d if d < depth => false,
+                d if d == depth => {
+                    entry.omv.as_mut().unwrap().push((mv, hash));
+                    true
+                }
+                _ => true,
+            },
+            None => false,
+        }
     }
 
     pub fn insert(&mut self, key: u64, value: Entry) {
