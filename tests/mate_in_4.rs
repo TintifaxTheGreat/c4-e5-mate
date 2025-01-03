@@ -17,7 +17,6 @@ static TEST_RESOURCE: &[&str] = &[
     "B7/1N6/2r5/Q7/2k5/4P3/2K5/8 w - - 0 1;???",
 ];
 
-#[ignore]
 #[test_case(0)]
 #[test_case(1)]
 

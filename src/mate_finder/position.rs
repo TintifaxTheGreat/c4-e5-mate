@@ -2,6 +2,7 @@ use super::constants::*;
 use super::store::{Entry, Store};
 use super::types::{ChessLines, ChessMoves, Helper};
 use chess::{Board, BoardStatus, ChessMove, MoveGen};
+use std::collections::HashSet;
 use std::mem;
 use std::str::FromStr;
 
@@ -47,7 +48,7 @@ impl Position {
 
         if depth == 0 {
             if previous_board.status() == BoardStatus::Checkmate {
-                println!("Mate: {:?}", previous_hash);
+                //println!("Mate: {:?}", previous_hash);
                 self.mate_positions.push(previous_hash);
             }
             return;
@@ -58,10 +59,6 @@ impl Position {
         moves.for_each(|mv| {
             previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
             let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
-            println!(
-                "Analysing move {:} at depth {:}, Hash {:}",
-                mv, depth, new_hash
-            );
 
             if !self
                 .store
@@ -75,10 +72,6 @@ impl Position {
                         depth,
                     },
                 );
-                println!(
-                    "Inserting move {:} at depth {:}, Hash {:}",
-                    mv, depth, new_hash
-                );
                 self.nmax(unsafe { *next_board.as_ptr() }, depth - 1);
             }
         });
@@ -91,77 +84,82 @@ impl Position {
         });
     }
 
-    /*fn collect_partials(&mut self) {
-        let mut entry: Entry;
-        let mut hash: u64;
-        for h in self.partials.iter() {
-            let mut moves = Vec::new();
-            hash = *h;
-            let mut opponents_turn = true;
-            loop {
-                opponents_turn = !opponents_turn;
-                entry = self.store.retreive(hash).unwrap();
-                match entry.omv {
-                    Some(m) => {
-                        moves.push(m);
-                        hash = entry.previous_hash;
-                        if self.store.is_child_count_greater_than_zero(hash) && opponents_turn {
-                            break;
-                        }
-                    }
-                    None => {
-                        moves.reverse();
-                        self.solutions.0.push(ChessMoves(Some(moves)));
-                        break;
-                    }
-                }
-            }
+    fn collect_partials(&mut self) {
+        let partials: Vec<u64> = self.partials.clone();
+        for h in partials.iter() {
+            self.collect_partials_detail(Vec::new(), *h, false);
         }
-    } */
+    }
 
-    fn find_moves_detail(&mut self, moves: &mut Vec<ChessMove>, h: u64, opponents_turn: bool) {
+    fn collect_partials_detail(&mut self, mm: Vec<ChessMove>, h: u64, opponents_turn: bool) {
         let entry = self.store.retreive(h).unwrap();
+        let mut moves: Vec<ChessMove>;
         match entry.omv {
             Some(omv) => {
                 for (mv, hash) in omv {
+                    moves = mm.clone();
+                    moves.push(mv);
+                    if self.store.is_child_count_greater_than_zero(hash) && opponents_turn {
+                        return;
+                    }
+                    self.collect_partials_detail(moves, hash, !opponents_turn);
+                    return;
+                }
+            }
+            None => {
+                moves = mm.clone();
+                moves.reverse();
+                self.solutions.0.push(ChessMoves(Some(moves)));
+            }
+        }
+    }
+
+    fn find_moves_detail(&mut self, mm: Vec<ChessMove>, top_h: u64, h: u64, opponents_turn: bool) {
+        let entry = self.store.retreive(h).unwrap();
+        let mut moves: Vec<ChessMove>;
+        match entry.omv {
+            Some(omv) => {
+                for (mv, hash) in omv {
+                    moves = mm.clone();
                     moves.push(mv);
 
                     // TODO optimise all of this
                     if opponents_turn {
                         self.store.decrement_child_count(hash);
                         if self.store.is_child_count_greater_than_zero(hash) {
-                            self.partials.push(h);
-                            println!("Partial: {:}", Helper::print_moves(&moves));
+                            self.partials.push(top_h);
                             return;
                         }
                     } else {
                         if !self.store.is_child_count_greater_than_zero(hash) {
-                            self.partials.push(h);
-                            println!("Partial_: {:?}", h);
-                            println!("Partial: {:}", Helper::print_moves(&moves));
+                            self.partials.push(top_h);
                             return;
                         }
                         self.store.set_child_count_zero(hash);
                     }
-                    self.find_moves_detail(moves, hash, !opponents_turn);
+                    self.find_moves_detail(moves, top_h, hash, !opponents_turn);
                 }
             }
             None => {
+                moves = mm.clone();
                 moves.reverse();
                 self.solutions.0.push(ChessMoves(Some(moves.to_vec())));
-                return;
             }
         }
     }
 
     fn find_moves(&mut self, h: u64) {
-        let mut moves: Vec<ChessMove> = Vec::new();
-        self.find_moves_detail(&mut moves, h, false);
+        self.find_moves_detail(Vec::new(), h, h, false);
     }
 
     pub fn get_solutions(&mut self) -> ChessLines {
         self.collect_mate_positions();
-        //self.collect_partials();
+        self.collect_partials();
+
+        // TODO amend this mess
+        let unique_solutions: HashSet<_> = self.solutions.0.drain(..).collect();
+        self.solutions.0 = unique_solutions.into_iter().collect();
+
         self.solutions.clone()
     }
 }

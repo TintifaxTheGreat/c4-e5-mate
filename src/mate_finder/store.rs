@@ -30,15 +30,17 @@ impl Store {
         mv: ChessMove,
         hash: u64,
     ) -> bool {
-        if let Some(entry) = self.h.get_mut(&key) {
-            if entry.depth < depth {
-                return false;
-            } else if entry.depth == depth {
-                entry.omv.as_mut().unwrap().push((mv, hash));
-            }
-            return true;
+        match self.h.get_mut(&key) {
+            Some(entry) => match entry.depth {
+                d if d < depth => false,
+                d if d == depth => {
+                    entry.omv.as_mut().unwrap().push((mv, hash));
+                    true
+                }
+                _ => true,
+            },
+            None => false,
         }
-        false
     }
 
     pub fn insert(&mut self, key: u64, value: Entry) {

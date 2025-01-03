@@ -1,7 +1,7 @@
 use chess::ChessMove;
 use std::fmt::Display;
 
-#[derive(PartialEq, Debug, Clone)]
+#[derive(PartialEq, Debug, Clone, Eq, Hash)]
 pub struct ChessMoves(pub Option<Vec<ChessMove>>);
 
 impl Display for ChessMoves {
