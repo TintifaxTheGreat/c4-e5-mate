@@ -48,7 +48,7 @@ impl Store {
     }
 
     pub fn retreive(&self, key: u64) -> Option<Entry> {
-        self.h.get(&key).cloned() // TODO: Check if this is correct
+        self.h.get(&key).cloned()
     }
 
     pub fn update_child_count(&mut self, key: u64, count: usize) {
@@ -58,7 +58,6 @@ impl Store {
     }
 
     pub fn decrement_child_count(&mut self, key: u64) {
-        //TODO we could do this in one step
         if let Some(entry) = self.h.get_mut(&key) {
             entry.child_count -= 1;
         }

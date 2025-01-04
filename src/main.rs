@@ -6,7 +6,7 @@ fn main() {
     match simple_logging::log_to_file("c4-e5-mate.log", LevelFilter::Info) {
         Ok(_) => {
             info!("Startup completed.");
-            let fen = "B7/1N6/2r5/Q7/2k5/4P3/2K5/8 w - - 0 1";
+            let fen = "8/3k4/8/3KR3/8/8/8/4B3 w - - 0 1";
             let time_start = time::Instant::now();
             let mut position = Position::new(fen.to_string(), 7);
 
