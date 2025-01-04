@@ -1,7 +1,8 @@
 use super::constants::*;
 use super::store::{Entry, Store};
-use super::types::{ChessLines, ChessMoves, Helper};
+use super::types::{ChessLines, ChessMoves};
 use chess::{Board, BoardStatus, ChessMove, MoveGen};
+use core::panic;
 use std::collections::HashSet;
 use std::mem;
 use std::str::FromStr;
@@ -18,6 +19,7 @@ pub struct Position {
 impl Position {
     /// Create a position giving a position as a FEN and max depth.
     pub fn new(fen: String, max_ply: usize) -> Self {
+        assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
             Ok(board) => Self {
                 max_ply,
@@ -40,17 +42,45 @@ impl Position {
                 depth: self.max_ply + 1,
             },
         );
-        self.nmax(self.board, self.max_ply);
+        self.nmax_alpha(self.board, self.max_ply);
     }
 
-    fn nmax(&mut self, previous_board: Board, depth: usize) {
+    fn nmax_alpha(&mut self, previous_board: Board, depth: usize) {
         let previous_hash = previous_board.get_hash();
 
-        if depth == 0 {
-            if previous_board.status() == BoardStatus::Checkmate {
-                //println!("Mate: {:?}", previous_hash);
-                self.mate_positions.push(previous_hash);
+        let mut next_board = mem::MaybeUninit::<Board>::uninit();
+        let moves = MoveGen::new_legal(&previous_board); // TODO filter in last level on checks, only
+        self.store.update_child_count(previous_hash, moves.len());
+        moves.for_each(|mv| {
+            previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
+            let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
+
+            if !self
+                .store
+                .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
+            {
+                self.store.insert(
+                    new_hash,
+                    Entry {
+                        omv: Some(vec![(mv, previous_hash)]),
+                        child_count: 0,
+                        depth,
+                    },
+                );
+                self.nmax_beta(unsafe { *next_board.as_ptr() }, depth - 1);
             }
+        });
+    }
+
+    fn nmax_beta(&mut self, previous_board: Board, depth: usize) {
+        let previous_hash = previous_board.get_hash();
+
+        if previous_board.status() == BoardStatus::Checkmate {
+            self.mate_positions.push(previous_hash);
+            return;
+        }
+
+        if depth == 0 {
             return;
         }
         let mut next_board = mem::MaybeUninit::<Board>::uninit();
@@ -72,7 +102,7 @@ impl Position {
                         depth,
                     },
                 );
-                self.nmax(unsafe { *next_board.as_ptr() }, depth - 1);
+                self.nmax_alpha(unsafe { *next_board.as_ptr() }, depth - 1);
             }
         });
     }
@@ -100,10 +130,10 @@ impl Position {
                     moves = mm.clone();
                     moves.push(mv);
                     if self.store.is_child_count_greater_than_zero(hash) && opponents_turn {
-                        return;
+                        continue;
                     }
                     self.collect_partials_detail(moves, hash, !opponents_turn);
-                    return;
+                    continue;
                 }
             }
             None => {
@@ -128,12 +158,12 @@ impl Position {
                         self.store.decrement_child_count(hash);
                         if self.store.is_child_count_greater_than_zero(hash) {
                             self.partials.push(top_h);
-                            return;
+                            continue;
                         }
                     } else {
                         if !self.store.is_child_count_greater_than_zero(hash) {
                             self.partials.push(top_h);
-                            return;
+                            continue;
                         }
                         self.store.set_child_count_zero(hash);
                     }

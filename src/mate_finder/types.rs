@@ -40,7 +40,9 @@ pub struct Helper {}
 
 impl Helper {
     pub fn print_moves(moves: &Vec<ChessMove>) -> String {
-        moves
+        let mut rmoves = moves.clone();
+        rmoves.reverse();
+        rmoves
             .iter()
             .map(|m| m.to_string())
             .collect::<Vec<String>>()
