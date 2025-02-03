@@ -47,8 +47,8 @@ impl Store {
         self.h.insert(key, value);
     }
 
-    pub fn retreive(&self, key: u64) -> Option<Entry> {
-        self.h.get(&key).cloned()
+    pub fn retreive(&self, key: u64) -> Option<&Entry> {
+        self.h.get(&key)
     }
 
     pub fn update_child_count(&mut self, key: u64, count: usize) {

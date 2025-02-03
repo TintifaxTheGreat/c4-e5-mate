@@ -122,17 +122,17 @@ impl Position {
     }
 
     fn collect_partials_detail(&mut self, mm: Vec<ChessMove>, h: u64, opponents_turn: bool) {
-        let entry = self.store.retreive(h).unwrap();
+        let entry = self.store.retreive(h).unwrap().clone();
         let mut moves: Vec<ChessMove>;
-        match entry.omv {
+        match &entry.omv {
             Some(omv) => {
                 for (mv, hash) in omv {
                     moves = mm.clone();
-                    moves.push(mv);
-                    if self.store.is_child_count_greater_than_zero(hash) && opponents_turn {
+                    moves.push(*mv);
+                    if self.store.is_child_count_greater_than_zero(*hash) && opponents_turn {
                         continue;
                     }
-                    self.collect_partials_detail(moves, hash, !opponents_turn);
+                    self.collect_partials_detail(moves, *hash, !opponents_turn);
                     continue;
                 }
             }
@@ -145,7 +145,7 @@ impl Position {
     }
 
     fn find_moves_detail(&mut self, mm: Vec<ChessMove>, top_h: u64, h: u64, opponents_turn: bool) {
-        let entry = self.store.retreive(h).unwrap();
+        let entry = self.store.retreive(h).unwrap().clone();
         let mut moves: Vec<ChessMove>;
         match entry.omv {
             Some(omv) => {
@@ -189,7 +189,6 @@ impl Position {
         // TODO amend this mess
         let unique_solutions: HashSet<_> = self.solutions.0.drain(..).collect();
         self.solutions.0 = unique_solutions.into_iter().collect();
-
         self.solutions.clone()
     }
 }
