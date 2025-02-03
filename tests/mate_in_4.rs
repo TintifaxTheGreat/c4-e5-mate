@@ -17,8 +17,9 @@ static TEST_RESOURCE: &[&str] = &[
     "7k/8/5N1P/8/2p5/2N5/8/3K3R w - - 0 1;c3b1, c4c3, d1e2, c3c2, h1c1, c2b1b, c1c8\nc3b1, c4c3, d1e2, c3c2, h1c1, c2b1n, c1c8\nc3b1, c4c3, d1e2, c3c2, h1c1, c2b1q, c1c8\nc3b1, c4c3, d1e2, c3c2, h1c1, c2b1r, c1c8",
     "8/4p3/1B6/2N5/2k5/1R4K1/8/7B w - - 0 1;g3g4, c4d4, b3d3, d4c4, h1d5, c4b4, d3b3\ng3g4, c4d4, b3d3, d4c4, h1d5, c4b5, d3b3\ng3g4, c4d4, b3d3, d4e5, g4g5, e7e6, b6c7\ng3g4, c4d4, b3d3, d4e5, g4g5, e7e6, c5d7\ng3g4, e7e5, g4f5, c4d4, c5b7, d4c4, b7a5\ng3g4, e7e5, g4f5, e5e4, f5e5, e4e3, h1d5\ng3g4, e7e6, h1c6, c4d4, c5e4, d4c4, e4d2\ng3g4, e7e6, h1c6, c4d4, c5e4, d4e5, b3b5\ng3g4, e7e6, h1c6, e6e5, c6b5, c4d4, b3d3\ng3g4, e7e6, h1c6, e6e5, c6b5, c4d5, b3d3",
     "8/3k4/8/3KR3/8/8/8/4B3 w - - 0 1;e1a5, d7c8, d5c6, c8b8, a5b6, b8a8, e5e8\ne1a5, d7c8, d5c6, c8b8, a5b6, b8c8, e5e8\ne1a5, d7c8, d5c6, c8b8, a5c7, b8a7, e5a5\ne1a5, d7c8, d5c6, c8b8, a5c7, b8a8, e5a5\ne1a5, d7c8, d5c6, c8b8, a5c7, b8c8, e5e8",
-    //"B7/1N6/2r5/Q7/2k5/4P3/2K5/8 w - - 0 1;???", TODO test case is working, but there are many combinations.
     "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1;???",
+    //"B7/1N6/2r5/Q7/2k5/4P3/2K5/8 w - - 0 1;???", TODO test case is working, but there are many combinations.
+    //"3q1rk1/4bp1p/1n2P2Q/1p1p1p2/6r1/Pp2R2N/1B1P2PP/7K w - - 0 1 bm h3g5", TODO too long to solve
 ];
 
 #[test_case(0)]
