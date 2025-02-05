@@ -1,8 +1,8 @@
-use chess::ChessMove;
+use cozy_chess::Move;
 use std::fmt::Display;
 
 #[derive(PartialEq, Debug, Clone, Eq, Hash)]
-pub struct ChessMoves(pub Option<Vec<ChessMove>>);
+pub struct ChessMoves(pub Option<Vec<Move>>);
 
 impl Display for ChessMoves {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,8 +39,8 @@ impl Display for ChessLines {
 pub struct Helper {}
 
 impl Helper {
-    pub fn print_moves(moves: &Vec<ChessMove>) -> String {
-        let mut rmoves = moves.clone();
+    pub fn print_moves(moves: &[Move]) -> String {
+        let mut rmoves = moves.to_owned();
         rmoves.reverse();
         rmoves
             .iter()
