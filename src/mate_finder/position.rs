@@ -1,10 +1,8 @@
 use super::constants::*;
 use super::store::{Entry, Store};
 use super::types::{ChessLines, ChessMoves};
-use chess::{Board, BoardStatus, ChessMove, MoveGen};
-use core::panic;
+use cozy_chess::{Board, GameStatus, Move};
 use std::collections::HashSet;
-use std::mem;
 use std::str::FromStr;
 
 pub struct Position {
@@ -35,47 +33,53 @@ impl Position {
 
     pub fn analyse(&mut self) {
         self.store.insert(
-            self.board.get_hash(),
+            self.board.hash(),
             Entry {
                 omv: None,
                 child_count: 0,
                 depth: self.max_ply + 1,
             },
         );
-        self.nmax_alpha(self.board, self.max_ply);
+        self.nmax_alpha(self.board.clone(), self.max_ply);
     }
 
     fn nmax_alpha(&mut self, previous_board: Board, depth: usize) {
-        let previous_hash = previous_board.get_hash();
+        let previous_hash = previous_board.hash();
 
-        let mut next_board = mem::MaybeUninit::<Board>::uninit();
-        let moves = MoveGen::new_legal(&previous_board); // TODO filter in last level on checks, only
-        self.store.update_child_count(previous_hash, moves.len());
-        moves.for_each(|mv| {
-            previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
-            let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
+        let mut count = 0;
+        previous_board.generate_moves(|moves| {
+            // TODO filter in last level on checks, only
 
-            if !self
-                .store
-                .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
-            {
-                self.store.insert(
-                    new_hash,
-                    Entry {
-                        omv: Some(vec![(mv, previous_hash)]),
-                        child_count: 0,
-                        depth,
-                    },
-                );
-                self.nmax_beta(unsafe { *next_board.as_ptr() }, depth - 1);
+            for mv in moves {
+                count += 1;
+                let mut new_board = previous_board.clone();
+                new_board.play_unchecked(mv);
+                let new_hash = new_board.hash();
+                if !self
+                    .store
+                    .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
+                {
+                    self.store.insert(
+                        new_hash,
+                        Entry {
+                            omv: Some(vec![(mv, previous_hash)]),
+                            child_count: 0,
+                            depth,
+                        },
+                    );
+                    self.nmax_beta(new_board, depth - 1);
+                }
             }
+            false
         });
+        self.store.update_child_count(previous_hash, count);
     }
 
     fn nmax_beta(&mut self, previous_board: Board, depth: usize) {
-        let previous_hash = previous_board.get_hash();
+        let previous_hash = previous_board.hash();
 
-        if previous_board.status() == BoardStatus::Checkmate {
+        let mut count = 0;
+        if previous_board.status() == GameStatus::Won {
             self.mate_positions.push(previous_hash);
             return;
         }
@@ -83,28 +87,31 @@ impl Position {
         if depth == 0 {
             return;
         }
-        let mut next_board = mem::MaybeUninit::<Board>::uninit();
-        let moves = MoveGen::new_legal(&previous_board); // TODO filter in last level on checks, only
-        self.store.update_child_count(previous_hash, moves.len());
-        moves.for_each(|mv| {
-            previous_board.make_move(mv, unsafe { &mut *next_board.as_mut_ptr() });
-            let new_hash = unsafe { next_board.assume_init_ref().get_hash() };
 
-            if !self
-                .store
-                .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
-            {
-                self.store.insert(
-                    new_hash,
-                    Entry {
-                        omv: Some(vec![(mv, previous_hash)]),
-                        child_count: 0,
-                        depth,
-                    },
-                );
-                self.nmax_alpha(unsafe { *next_board.as_ptr() }, depth - 1);
+        previous_board.generate_moves(|moves| {
+            for mv in moves {
+                count += 1;
+                let mut new_board = previous_board.clone();
+                new_board.play_unchecked(mv);
+                let new_hash = new_board.hash();
+                if !self
+                    .store
+                    .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
+                {
+                    self.store.insert(
+                        new_hash,
+                        Entry {
+                            omv: Some(vec![(mv, previous_hash)]),
+                            child_count: 0,
+                            depth,
+                        },
+                    );
+                    self.nmax_alpha(new_board, depth - 1);
+                }
             }
+            false
         });
+        self.store.update_child_count(previous_hash, count);
     }
 
     fn collect_mate_positions(&mut self) {
@@ -121,9 +128,9 @@ impl Position {
         }
     }
 
-    fn collect_partials_detail(&mut self, mm: Vec<ChessMove>, h: u64, opponents_turn: bool) {
+    fn collect_partials_detail(&mut self, mm: Vec<Move>, h: u64, opponents_turn: bool) {
         let entry = self.store.retreive(h).unwrap().clone();
-        let mut moves: Vec<ChessMove>;
+        let mut moves: Vec<Move>;
         match &entry.omv {
             Some(omv) => {
                 for (mv, hash) in omv {
@@ -144,9 +151,9 @@ impl Position {
         }
     }
 
-    fn find_moves_detail(&mut self, mm: Vec<ChessMove>, top_h: u64, h: u64, opponents_turn: bool) {
+    fn find_moves_detail(&mut self, mm: Vec<Move>, top_h: u64, h: u64, opponents_turn: bool) {
         let entry = self.store.retreive(h).unwrap().clone();
-        let mut moves: Vec<ChessMove>;
+        let mut moves: Vec<Move>;
         match entry.omv {
             Some(omv) => {
                 for (mv, hash) in omv {

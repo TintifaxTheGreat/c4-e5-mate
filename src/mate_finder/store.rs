@@ -1,9 +1,9 @@
-use chess::ChessMove;
+use cozy_chess::Move;
 use hashbrown::HashMap;
 
 #[derive(Clone)]
 pub struct Entry {
-    pub omv: Option<Vec<(ChessMove, u64)>>,
+    pub omv: Option<Vec<(Move, u64)>>,
     pub child_count: usize,
     pub depth: usize,
 }
@@ -27,7 +27,7 @@ impl Store {
         &mut self,
         key: u64,
         depth: usize,
-        mv: ChessMove,
+        mv: Move,
         hash: u64,
     ) -> bool {
         match self.h.get_mut(&key) {
