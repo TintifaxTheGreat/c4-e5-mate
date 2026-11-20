@@ -1,9 +1,8 @@
-/// Some useful constants
+/// Constants used across the mate finder.
 pub mod constants;
 
+/// The line-of-play types returned by the search.
 pub mod types;
 
-/// The position struct
+/// The `Position` type and its forced-mate search.
 pub mod position;
-
-pub mod store;
