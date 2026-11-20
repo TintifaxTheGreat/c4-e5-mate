@@ -1,8 +1,9 @@
 //! Cross-checks the engine against an independent reference solver.
 //!
-//! The reference is a plain full-width recursive search with no store, no
-//! transposition cut and no memo keyed on tree depth, so agreement on a large
-//! sample exercises exactly the machinery that makes `Position` fast.
+//! The reference is a plain full-width recursive search with a straightforward
+//! memo, written independently of the engine's search. Agreement on a large
+//! sample therefore validates the engine's depth-keyed memo and line
+//! enumeration against a simple oracle.
 //!
 //! The sample sizes below are kept small enough for a normal `cargo test`.
 //! Raise them when changing the search: 20000 scattered and 3000 playout
@@ -10,7 +11,7 @@
 
 extern crate c4_e5_mate;
 use c4_e5_mate::mate_finder::position::Position;
-use cozy_chess::{Board, BoardBuilder, Color, GameStatus, Move, Piece, Square};
+use cozy_chess::{Board, BoardBuilder, Color, GameStatus, Move, Piece};
 use std::collections::HashMap;
 
 /// Independent reference solver. `mating` is the side trying to mate, which is
@@ -124,8 +125,7 @@ fn reference(fen: &str, max_ply: usize) -> Vec<String> {
 }
 
 fn app(fen: &str, max_ply: usize) -> Vec<String> {
-    let mut p = Position::new(fen.to_string(), max_ply);
-    p.analyse();
+    let p = Position::new(fen.to_string(), max_ply);
     let s = p.get_solutions().to_string();
     if s.is_empty() {
         return Vec::new();
@@ -324,8 +324,7 @@ fn mating_side_mated_is_not_a_solution() {
         "7k/8/8/8/8/8/6PP/r6K w - - 0 1",
         "7k/8/8/8/8/8/5q2/7K w - - 0 1",
     ] {
-        let mut p = Position::new(fen.to_string(), 1);
-        p.analyse();
+        let p = Position::new(fen.to_string(), 1);
         assert!(
             p.get_solutions().0.is_empty(),
             "spurious solution for {}",

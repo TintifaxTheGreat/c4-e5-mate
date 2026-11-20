@@ -5,5 +5,3 @@ pub mod types;
 
 /// The position struct
 pub mod position;
-
-pub mod store;

@@ -1,5 +1,4 @@
 use super::constants::*;
-use super::store::{Entry, Store};
 use super::types::{ChessLines, ChessMoves};
 use cozy_chess::{Board, GameStatus, Move};
 use hashbrown::HashMap;
@@ -9,8 +8,6 @@ use std::str::FromStr;
 pub struct Position {
     pub max_ply: usize,
     pub board: Board,
-    store: Store,
-    solutions: ChessLines,
 }
 
 impl Position {
@@ -18,103 +15,17 @@ impl Position {
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
-            Ok(board) => Self {
-                max_ply,
-                board,
-                store: Store::new(),
-                solutions: ChessLines(Vec::new()),
-            },
+            Ok(board) => Self { max_ply, board },
             Err(_) => panic!("FEN not valid"),
         }
     }
 
-    pub fn analyse(&mut self) {
-        self.store.insert(
-            self.board.hash(),
-            Entry {
-                omv: None,
-                child_count: 0,
-                depth: self.max_ply + 1,
-            },
-        );
-        self.nmax_alpha(self.board.clone(), self.max_ply);
-    }
-
-    fn nmax_alpha(&mut self, previous_board: Board, depth: usize) {
-        let previous_hash = previous_board.hash();
-
-        let mut count = 0;
-        previous_board.generate_moves(|moves| {
-            // TODO filter in last level on checks, only
-
-            for mv in moves {
-                count += 1;
-                let mut new_board = previous_board.clone();
-                new_board.play_unchecked(mv);
-                let new_hash = new_board.hash();
-                if !self
-                    .store
-                    .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
-                {
-                    self.store.insert(
-                        new_hash,
-                        Entry {
-                            omv: Some(vec![(mv, previous_hash)]),
-                            child_count: 0,
-                            depth,
-                        },
-                    );
-                    self.nmax_beta(new_board, depth - 1);
-                }
-            }
-            false
-        });
-        self.store.update_child_count(previous_hash, count);
-    }
-
-    fn nmax_beta(&mut self, previous_board: Board, depth: usize) {
-        let previous_hash = previous_board.hash();
-
-        let mut count = 0;
-        if previous_board.status() == GameStatus::Won {
-            return;
-        }
-
-        if depth == 0 {
-            return;
-        }
-
-        previous_board.generate_moves(|moves| {
-            for mv in moves {
-                count += 1;
-                let mut new_board = previous_board.clone();
-                new_board.play_unchecked(mv);
-                let new_hash = new_board.hash();
-                if !self
-                    .store
-                    .contains_higher_or_equal_depth(new_hash, depth, mv, previous_hash)
-                {
-                    self.store.insert(
-                        new_hash,
-                        Entry {
-                            omv: Some(vec![(mv, previous_hash)]),
-                            child_count: 0,
-                            depth,
-                        },
-                    );
-                    self.nmax_alpha(new_board, depth - 1);
-                }
-            }
-            false
-        });
-        self.store.update_child_count(previous_hash, count);
-    }
-
     /// Evaluate a position to get its forced-mate distance in plies.
     ///
-    /// `remaining` is the number of plies still available, mirroring the depth
-    /// `analyse` searched with, so the memo is keyed on (hash, remaining): the
-    /// same position has different values depending on how much horizon is left.
+    /// `remaining` is the search horizon: the number of plies still available.
+    /// The memo is keyed on (hash, remaining) because the same position has a
+    /// different value depending on how many plies are left, so a hash-only
+    /// memo would be wrong.
     /// Alpha (mating side): min over children + 1, if any child forces mate.
     /// Beta (defender): max over children + 1, only if ALL children force mate.
     fn eval_node(
@@ -149,10 +60,6 @@ impl Position {
                 for mv in moves {
                     let mut child = board.clone();
                     child.play_unchecked(mv);
-                    // Only explore positions visited during analysis.
-                    if !self.store.contains(child.hash()) {
-                        continue;
-                    }
                     if let Some(d) = self.eval_node(&child, false, remaining - 1, cache) {
                         if d < min_d {
                             min_d = d;
@@ -173,10 +80,6 @@ impl Position {
                 for mv in moves {
                     let mut child = board.clone();
                     child.play_unchecked(mv);
-                    if !self.store.contains(child.hash()) {
-                        all_win = false;
-                        break;
-                    }
                     match self.eval_node(&child, true, remaining - 1, cache) {
                         Some(d) => {
                             if d > max_d {
@@ -202,11 +105,11 @@ impl Position {
         result
     }
 
-    pub fn get_solutions(&mut self) -> ChessLines {
+    pub fn get_solutions(&self) -> ChessLines {
         let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
         let target_depth = match self.eval_node(&self.board, true, self.max_ply, &mut cache) {
             Some(d) => d,
-            None => return self.solutions.clone(),
+            None => return ChessLines(Vec::new()),
         };
 
         let mut solutions: Vec<Vec<Move>> = Vec::new();
@@ -222,9 +125,7 @@ impl Position {
 
         let unique_solutions: HashSet<_> =
             solutions.into_iter().map(|m| ChessMoves(Some(m))).collect();
-        self.solutions.0 = unique_solutions.into_iter().collect();
-
-        self.solutions.clone()
+        ChessLines(unique_solutions.into_iter().collect())
     }
 
     /// Walk every line that the mating side can force, using the values
@@ -251,22 +152,20 @@ impl Position {
             return;
         }
 
-        // Plies still available in the analysed tree; the memo key.
-        let in_tree = self.max_ply - path.len();
+        // The search horizon at this node, which keys the memo. This is distinct
+        // from `to_mate`, the distance to mate.
+        let remaining = self.max_ply - path.len();
 
         board.generate_moves(|moves| {
             for mv in moves {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
-                if !self.store.contains(child.hash()) {
-                    continue;
-                }
 
                 // `eval_node` returns on a mate without memoising it, so fall
                 // back to the board. The child is a defender node exactly when
                 // this node belongs to the mating side.
                 let child_value = cache
-                    .get(&(child.hash(), in_tree - 1))
+                    .get(&(child.hash(), remaining - 1))
                     .copied()
                     .flatten()
                     .or_else(|| (is_alpha && child.status() == GameStatus::Won).then_some(0));
@@ -295,8 +194,6 @@ impl Default for Position {
         Self {
             max_ply: DEFAULT_MAX_PLY,
             board: Board::default(),
-            store: Store::default(),
-            solutions: ChessLines(Vec::default()),
         }
     }
 }
