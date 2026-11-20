@@ -5,13 +5,21 @@ use hashbrown::HashMap;
 use std::collections::HashSet;
 use std::str::FromStr;
 
+/// A chess position together with a search depth.
+///
+/// `max_ply` is the maximum number of plies to search for a forced mate and is
+/// counted in plies, so it is always odd.
 pub struct Position {
     pub max_ply: usize,
     pub board: Board,
 }
 
 impl Position {
-    /// Create a position giving a position as a FEN and max depth.
+    /// Create a position from a FEN string and a maximum search depth in plies.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_ply` is even, or if `fen` does not parse as a valid FEN.
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
@@ -28,6 +36,12 @@ impl Position {
     /// memo would be wrong.
     /// Alpha (mating side): min over children + 1, if any child forces mate.
     /// Beta (defender): max over children + 1, only if ALL children force mate.
+    ///
+    /// A `GameStatus::Won` board means the side to move is checkmated, which is
+    /// a solution only when the defender is the one mated: on an alpha node it
+    /// is the mating side that has been mated, which loses the line rather than
+    /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
+    /// defender is not mated, so it is not a solution.
     fn eval_node(
         &self,
         board: &Board,
@@ -36,11 +50,7 @@ impl Position {
         cache: &mut HashMap<(u64, usize), Option<usize>>,
     ) -> Option<usize> {
         match board.status() {
-            // The side to move is checkmated. That is only a solution when the
-            // defender is the one mated: on an alpha node it is the mating side
-            // that has been mated, which loses the line rather than winning it.
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
-            // Stalemate or another draw: the defender is not mated.
             GameStatus::Drawn => return None,
             GameStatus::Ongoing => {}
         }
@@ -105,6 +115,11 @@ impl Position {
         result
     }
 
+    /// Find every forced-mate line available to the side to move within
+    /// `max_ply`.
+    ///
+    /// Returns all lines that force mate within the horizon. An empty
+    /// `ChessLines` means no forced mate was found within that horizon.
     pub fn get_solutions(&self) -> ChessLines {
         let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
         let target_depth = match self.eval_node(&self.board, true, self.max_ply, &mut cache) {
@@ -135,6 +150,13 @@ impl Position {
     /// only play a move that keeps that distance falling, so the line stays a
     /// fastest mate. The defender may play anything legal, and a defence that
     /// walks into a quicker mate yields a correspondingly shorter line.
+    ///
+    /// Only a mated defender terminates a solution line; a mated mating side
+    /// does not. The search horizon at each node is what keys the memo, and it
+    /// is distinct from `to_mate`, the distance to mate. Because `eval_node`
+    /// returns on a mate without memoising it, the lookup falls back to reading
+    /// the board; the child is a defender node exactly when the current node
+    /// belongs to the mating side.
     fn collect_solutions(
         &self,
         board: &Board,
@@ -145,15 +167,12 @@ impl Position {
         cache: &HashMap<(u64, usize), Option<usize>>,
     ) {
         if board.status() == GameStatus::Won {
-            // Only a mated defender ends a solution; a mated mating side does not.
             if !is_alpha {
                 solutions.push(path.clone());
             }
             return;
         }
 
-        // The search horizon at this node, which keys the memo. This is distinct
-        // from `to_mate`, the distance to mate.
         let remaining = self.max_ply - path.len();
 
         board.generate_moves(|moves| {
@@ -161,9 +180,6 @@ impl Position {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
 
-                // `eval_node` returns on a mate without memoising it, so fall
-                // back to the board. The child is a defender node exactly when
-                // this node belongs to the mating side.
                 let child_value = cache
                     .get(&(child.hash(), remaining - 1))
                     .copied()
@@ -174,8 +190,6 @@ impl Position {
                     continue;
                 };
 
-                // The mating side has to pick a fastest mate; the defender is
-                // free to choose, however quickly the chosen move loses.
                 if is_alpha && child_value != to_mate - 1 {
                     continue;
                 }

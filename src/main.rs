@@ -1,3 +1,6 @@
+//! Binary entry point: sets up file logging, then finds and prints the
+//! forced-mate lines for a hard-coded test position.
+
 use c4_e5_mate::mate_finder::position::Position;
 use log::{info, LevelFilter};
 use std::time;
