@@ -19,7 +19,7 @@ simple-logging = "2.0"
 
 [dev-dependencies]
 test-case = "3.0.0"
-ctor = "0.2"
+ctor = "1.0"
 
 # The search is compute-bound and cozy-chess is mostly inlined bitboard accessors,
 # so at opt-level = 0 the test suite runs ~30x slower (~269 s vs ~9 s).
