@@ -111,8 +111,88 @@ impl Position {
             }
         };
 
-        cache.insert(key, result);
+        // Cache only successful nodes. A cached `None` is a bound, not a fact:
+        // it means only "no mate within this horizon", and dropping it costs a
+        // re-search, never a wrong answer.
+        if result.is_some() {
+            cache.insert(key, result);
+        }
         result
+    }
+
+    /// Returns the forced-mate distance in plies, or `None` if there is no
+    /// forced mate within `max_ply`.
+    ///
+    /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
+    /// for a correct `bm #N`. No lines are enumerated.
+    pub fn mate_distance(&self) -> Option<usize> {
+        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        self.distance_with(&mut cache)
+    }
+
+    /// Returns the forced-mate distance in plies, or `None` if there is no
+    /// forced mate within `max_ply`, using the supplied memo.
+    fn distance_with(&self, cache: &mut HashMap<(u64, usize), Option<usize>>) -> Option<usize> {
+        self.eval_node(&self.board, true, self.max_ply, cache)
+    }
+
+    /// Returns true if `moves` is an optimal forced-mate line from this
+    /// position.
+    ///
+    /// The line is walked from the root, maintaining a memo across the walk.
+    /// At each mating-side move (even index, since the root side to move is
+    /// the mating side) the move is optimal only if the child's distance is
+    /// exactly one less than the current node's distance. At each defender
+    /// move (odd index) the defender may play anything legal, so only the
+    /// child having *some* distance is required. Every move must be legal in
+    /// its position, and the line must end in checkmate with the final
+    /// position's distance being 0.
+    pub fn verify_line(&self, moves: &[Move]) -> bool {
+        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        self.verify_line_with(moves, &mut cache)
+    }
+
+    /// Returns true if `moves` is an optimal forced-mate line from this
+    /// position, using the supplied memo.
+    fn verify_line_with(
+        &self,
+        moves: &[Move],
+        cache: &mut HashMap<(u64, usize), Option<usize>>,
+    ) -> bool {
+        let Some(root_distance) = self.eval_node(&self.board, true, self.max_ply, cache) else {
+            return false;
+        };
+        let mut board = self.board.clone();
+        let mut remaining = self.max_ply;
+        let mut distance = root_distance;
+        for (i, mv) in moves.iter().enumerate() {
+            if !board.is_legal(*mv) {
+                return false;
+            }
+            board.play_unchecked(*mv);
+            remaining -= 1;
+            let is_alpha = i % 2 == 0;
+            let child_distance = self
+                .eval_node(&board, !is_alpha, remaining, cache)
+                .or_else(|| (is_alpha && board.status() == GameStatus::Won).then_some(0));
+            let Some(child_distance) = child_distance else {
+                return false;
+            };
+            if is_alpha && child_distance != distance - 1 {
+                return false;
+            }
+            distance = child_distance;
+        }
+        board.status() == GameStatus::Won && distance == 0
+    }
+
+    /// Returns the forced-mate distance and whether `moves` is an optimal
+    /// line, sharing a single memo between the two.
+    pub fn check_line(&self, moves: &[Move]) -> (Option<usize>, bool) {
+        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        let distance = self.distance_with(&mut cache);
+        let ok = self.verify_line_with(moves, &mut cache);
+        (distance, ok)
     }
 
     /// Find every forced-mate line available to the side to move within
@@ -209,5 +289,55 @@ impl Default for Position {
             max_ply: DEFAULT_MAX_PLY,
             board: Board::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cozy_chess::Move;
+
+    /// A mate-in-2: `a5a7` forks the queen and king, the queen takes the
+    /// rook, and `h6h8` mates.
+    const MATE_IN_2_FEN: &str = "8/4k3/7R/R7/8/8/8/K7 w - - 0 1";
+
+    fn parse_pv(tokens: &str) -> Vec<Move> {
+        tokens
+            .split_whitespace()
+            .map(|t| Move::from_str(t).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mate_distance_is_three_for_mate_in_2() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
+        assert_eq!(p.mate_distance(), Some(3));
+    }
+
+    #[test]
+    fn mate_distance_is_none_below_true_distance() {
+        // The mate needs three plies; a two-ply horizon cannot see it.
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 1);
+        assert_eq!(p.mate_distance(), None);
+    }
+
+    #[test]
+    fn verify_line_accepts_correct_line() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
+        assert!(p.verify_line(&parse_pv("a5a7 e7d8 h6h8")));
+    }
+
+    #[test]
+    fn verify_line_rejects_non_fastest_mating_side_move() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
+        // `a5b5` also forks, but the king escapes to `e8`, so the line is not
+        // a fastest mate: the mating side's first move must be `a5a7`.
+        assert!(!p.verify_line(&parse_pv("a5b5 e7e8 h6h8")));
+    }
+
+    #[test]
+    fn verify_line_rejects_illegal_move() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
+        assert!(!p.verify_line(&parse_pv("a5a5 e7d8 h6h8")));
     }
 }

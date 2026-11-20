@@ -132,28 +132,11 @@ fn main() {
         // memory is one position's memo. Work is bounded by --max-mate and
         // --limit.
         let position = Position::new(entry.fen.clone(), max_ply);
-        let lines = position.get_solutions();
-        let rendered: Vec<String> = lines.0.iter().map(|l| l.to_string()).collect();
-        if rendered.is_empty() {
-            failed += 1;
-            println!("failed: no line found for {} #{}", entry.fen, mate_in);
-            continue;
-        }
-        let longest = rendered
-            .iter()
-            .map(|l| l.matches(", ").count() + 1)
-            .max()
-            .unwrap();
-        let shortest = rendered
-            .iter()
-            .map(|l| l.matches(", ").count() + 1)
-            .min()
-            .unwrap();
-        let distance_ok = longest == 2 * n - 1;
+        let expected = 2 * n - 1;
         // Compare moves, not strings: EPD writes castling as `e1g1` while the
         // engine renders it as king-takes-own-rook (`e1h1`).
-        let pv_ok = if entry.pv.is_empty() {
-            true
+        let (distance, pv_ok) = if entry.pv.is_empty() {
+            (position.mate_distance(), true)
         } else {
             match resolve_pv(&entry.fen, &entry.pv) {
                 None => {
@@ -162,13 +145,10 @@ fn main() {
                     println!("  pv:      {}", entry.pv.join(" "));
                     continue;
                 }
-                Some(expected) => lines
-                    .0
-                    .iter()
-                    .filter_map(|l| l.0.as_ref())
-                    .any(|line| line == &expected),
+                Some(resolved) => position.check_line(&resolved),
             }
         };
+        let distance_ok = distance == Some(expected);
         if distance_ok && pv_ok {
             solved += 1;
             if opts.verbose {
@@ -178,12 +158,7 @@ fn main() {
             failed += 1;
             println!("failed: {} #{}", entry.fen, mate_in);
             println!("  pv:      {}", entry.pv.join(" "));
-            println!(
-                "  longest: {}  shortest: {}  expected: {}",
-                longest,
-                shortest,
-                2 * n - 1
-            );
+            println!("  distance: {:?}  expected: {}", distance, expected);
         }
     }
 
