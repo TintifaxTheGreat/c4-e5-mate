@@ -45,8 +45,8 @@ Three semantics are worth knowing because they surprise people:
 
 ## Binaries
 
-- **`c4-e5-mate`** (`src/main.rs`) solves a hard-coded position at 11 plies and
-  prints the elapsed time and every mate line.
+- **`c4-e5-mate`** (`src/main.rs`) solves a hard-coded position and prints the
+  elapsed time and every mate line.
 - **`epd_suite`** (`src/bin/epd_suite.rs`) runs the engine over a mate-track EPD
   file. The `epd` module parses each line's FEN and `bm #N` / `PV` opcodes and
   resolves the principal variation against the engine's legal moves.
@@ -64,18 +64,17 @@ Measured on a 31 GB machine, release build, one position at a time:
 
 | mate in | plies | time | peak RSS |
 |---|---|---|---|
-| 2–3 | 3–5 | <1 ms – 42 ms | ~10 MB |
-| 4 | 7 | up to 15 s | ~815 MB |
-| 5 | 9 | 7–35 s | ~3.25 GB |
-| 6 | 11 | minutes | ~8 GB |
-| 7+ | 13+ | — | exceeds 31 GB |
+| 2–3 | 3–5 | <1 ms | ~4 MB |
+| 4 | 7 | ~0.1 s | ~21 MB |
+| 7 | 13 | ~3.9 s | ~17 MB |
 
-Memory, not time, is the binding constraint. It grows roughly **4× per additional
-move** because the search memoises every node at every remaining depth. The
-practical ceiling is **mate-in-5**; mate-in-6 is an opt-in experiment. Mate-in-7
-and deeper are not reachable by waiting longer — only by changing the algorithm
-(for example, a fixed-size transposition table with replacement instead of an
-unbounded `HashMap`).
+The full 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in about
+4.0 s with a peak RSS of about 21 MB.
+
+Memory is no longer the binding constraint, and the practical ceiling is
+currently unknown. The figures above come from work that improved mate-in-7 from
+572.9 s / 3.2 GB to 3.9 s / 17 MB; how far the current approach scales is
+unmeasured.
 
 ## Limitations
 

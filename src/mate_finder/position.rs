@@ -10,7 +10,9 @@ use std::str::FromStr;
 /// `max_ply` is the maximum number of plies to search for a forced mate and is
 /// counted in plies, so it is always odd.
 pub struct Position {
+    /// Maximum search depth in plies; always odd.
     pub max_ply: usize,
+    /// The position being solved.
     pub board: Board,
 }
 
@@ -31,11 +33,24 @@ impl Position {
     /// Evaluate a position to get its forced-mate distance in plies.
     ///
     /// `remaining` is the search horizon: the number of plies still available.
-    /// The memo is keyed on (hash, remaining) because the same position has a
-    /// different value depending on how many plies are left, so a hash-only
-    /// memo would be wrong.
+    /// The memo is keyed on the position hash and holds exact distances, which
+    /// are horizon-independent: a value proven at a shallower horizon stays
+    /// valid at a deeper one. A cached distance is only an answer for *this*
+    /// query if it fits inside the remaining horizon, hence the
+    /// `d <= remaining` guard.
+    ///
     /// Alpha (mating side): min over children + 1, if any child forces mate.
     /// Beta (defender): max over children + 1, only if ALL children force mate.
+    ///
+    /// The alpha branch narrows the horizon as it goes: once a mate at distance
+    /// `min_d` is in hand, any child whose value is `>= min_d` cannot improve
+    /// the minimum, so it need only be searched to horizon `min_d - 1`. A
+    /// shorter mate needs *less* horizon, so lowering the bound can never prune
+    /// one away.
+    ///
+    /// Only successful nodes are cached. A cached `None` is a bound, not a
+    /// fact: it means only "no mate within this horizon", and dropping it costs
+    /// a re-search, never a wrong answer.
     ///
     /// A `GameStatus::Won` board means the side to move is checkmated, which is
     /// a solution only when the defender is the one mated: on an alpha node it
@@ -61,8 +76,6 @@ impl Position {
 
         let key = board.hash();
         if let Some(&d) = cache.get(&key) {
-            // An exact distance is horizon-independent, but it is only an
-            // answer for THIS query if it fits inside the remaining horizon.
             return if d <= remaining { Some(d) } else { None };
         }
 
@@ -72,7 +85,12 @@ impl Position {
                 for mv in moves {
                     let mut child = board.clone();
                     child.play_unchecked(mv);
-                    if let Some(d) = self.eval_node(&child, false, remaining - 1, cache) {
+                    let horizon = if min_d == usize::MAX {
+                        remaining - 1
+                    } else {
+                        min_d.saturating_sub(1)
+                    };
+                    if let Some(d) = self.eval_node(&child, false, horizon, cache) {
                         if d < min_d {
                             min_d = d;
                         }
@@ -113,9 +131,6 @@ impl Position {
             }
         };
 
-        // Cache only successful nodes. A cached `None` is a bound, not a fact:
-        // it means only "no mate within this horizon", and dropping it costs a
-        // re-search, never a wrong answer.
         if let Some(d) = result {
             cache.insert(key, d);
         }
@@ -177,8 +192,14 @@ impl Position {
 
     /// Returns true if `moves` is an optimal forced-mate line from this
     /// position, using the supplied memo.
+    ///
+    /// A line longer than the search horizon cannot be an optimal mate line, so
+    /// it is rejected up front.
     fn verify_line_with(&self, moves: &[Move], cache: &mut HashMap<u64, usize>) -> bool {
-        let Some(root_distance) = self.eval_node(&self.board, true, self.max_ply, cache) else {
+        if moves.len() > self.max_ply {
+            return false;
+        }
+        let Some(root_distance) = self.search_distance(cache) else {
             return false;
         };
         let mut board = self.board.clone();
@@ -221,7 +242,7 @@ impl Position {
     /// `ChessLines` means no forced mate was found within that horizon.
     pub fn get_solutions(&self) -> ChessLines {
         let mut cache = HashMap::<u64, usize>::new();
-        let target_depth = match self.eval_node(&self.board, true, self.max_ply, &mut cache) {
+        let target_depth = match self.search_distance(&mut cache) {
             Some(d) => d,
             None => return ChessLines(Vec::new()),
         };
@@ -234,7 +255,7 @@ impl Position {
             &mut solutions,
             true,
             target_depth,
-            &cache,
+            &mut cache,
         );
 
         let unique_solutions: HashSet<_> =
@@ -256,6 +277,17 @@ impl Position {
     /// returns on a mate without memoising it, the lookup falls back to reading
     /// the board; the child is a defender node exactly when the current node
     /// belongs to the mating side.
+    ///
+    /// `eval_node`'s alpha narrowing skips children that cannot improve the
+    /// minimum, so their exact distance may be absent from the memo; on a miss
+    /// this re-evaluates to recover it. The result is horizon-independent and
+    /// bounded by the remaining depth.
+    ///
+    /// The mating side must pick a fastest mate. The defender is free, but a
+    /// defender node of distance `to_mate` has every child at `<= to_mate - 1`
+    /// by construction, so a larger value cannot belong to the line. With a
+    /// hash-only memo the lookup is horizon-independent, so this bound must be
+    /// explicit.
     fn collect_solutions(
         &self,
         board: &Board,
@@ -263,7 +295,7 @@ impl Position {
         solutions: &mut Vec<Vec<Move>>,
         is_alpha: bool,
         to_mate: usize,
-        cache: &HashMap<u64, usize>,
+        cache: &mut HashMap<u64, usize>,
     ) {
         if board.status() == GameStatus::Won {
             if !is_alpha {
@@ -280,17 +312,12 @@ impl Position {
                 let child_value = cache
                     .get(&child.hash())
                     .copied()
-                    .or_else(|| (is_alpha && child.status() == GameStatus::Won).then_some(0));
+                    .or_else(|| self.eval_node(&child, !is_alpha, to_mate - 1, cache));
 
                 let Some(child_value) = child_value else {
                     continue;
                 };
 
-                // The mating side must pick a fastest mate. The defender is
-                // free, but a defender node of distance `to_mate` has every
-                // child at distance <= to_mate - 1 by construction, so a larger
-                // value cannot belong to this line. With a hash-only memo the
-                // lookup is horizon-independent, so this bound must be explicit.
                 if is_alpha {
                     if child_value != to_mate - 1 {
                         continue;
@@ -339,9 +366,9 @@ mod tests {
         assert_eq!(p.mate_distance(), Some(3));
     }
 
+    /// The mate needs three plies; a two-ply horizon cannot see it.
     #[test]
     fn mate_distance_is_none_below_true_distance() {
-        // The mate needs three plies; a two-ply horizon cannot see it.
         let p = Position::new(MATE_IN_2_FEN.to_string(), 1);
         assert_eq!(p.mate_distance(), None);
     }
@@ -352,11 +379,11 @@ mod tests {
         assert!(p.verify_line(&parse_pv("a5a7 e7d8 h6h8")));
     }
 
+    /// `a5b5` also forks, but the king escapes to `e8`, so the line is not a
+    /// fastest mate: the mating side's first move must be `a5a7`.
     #[test]
     fn verify_line_rejects_non_fastest_mating_side_move() {
         let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
-        // `a5b5` also forks, but the king escapes to `e8`, so the line is not
-        // a fastest mate: the mating side's first move must be `a5a7`.
         assert!(!p.verify_line(&parse_pv("a5b5 e7e8 h6h8")));
     }
 
@@ -364,5 +391,23 @@ mod tests {
     fn verify_line_rejects_illegal_move() {
         let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
         assert!(!p.verify_line(&parse_pv("a5a5 e7d8 h6h8")));
+    }
+
+    /// A five-move line is longer than the three-ply horizon. Every move is
+    /// legal, so only the length guard rejects it.
+    #[test]
+    fn verify_line_rejects_over_long_line() {
+        let fen = "1r4k1/8/5PP1/K7/6NR/7B/1r6/7R w - - 0 1";
+        let pv = crate::mate_finder::epd::resolve_pv(
+            fen,
+            &["g4h6", "g8h8", "h6f7", "h8g8", "h4h8"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("PV resolves to legal moves");
+        assert_eq!(pv.len(), 5);
+        let p = Position::new(fen.to_string(), 3);
+        assert!(!p.verify_line(&pv));
     }
 }

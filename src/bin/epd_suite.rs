@@ -1,7 +1,8 @@
 //! CLI runner for mate-track EPD files.
 //!
 //! Usage:
-//!   cargo run --release --bin epd_suite -- <file> [--max-mate N] [--limit N] [--verbose]
+//!
+//! `cargo run --release --bin epd_suite -- <file> [--max-mate N] [--limit N] [--verbose]`
 
 use c4_e5_mate::mate_finder::epd::{parse_line, resolve_pv};
 use c4_e5_mate::mate_finder::position::Position;
@@ -93,6 +94,13 @@ fn parse_lenient(path: &PathBuf) -> (Vec<c4_e5_mate::mate_finder::epd::EpdEntry>
     (entries, parse_errors)
 }
 
+/// Run the suite over the parsed entries.
+///
+/// The search is synchronous, so at most one is ever in flight and peak memory
+/// is one position's memo; work is bounded by `--max-mate` and `--limit`.
+/// Principal variations are compared as moves rather than strings because EPD
+/// writes castling as `e1g1` while the engine renders it as king-takes-own-rook
+/// (`e1h1`).
 fn main() {
     let opts = parse_args();
 
@@ -128,13 +136,8 @@ fn main() {
         attempted += 1;
         let n = mate_in as usize;
         let max_ply = 2 * n - 1;
-        // Synchronous search: at most one search is ever in flight, so peak
-        // memory is one position's memo. Work is bounded by --max-mate and
-        // --limit.
         let position = Position::new(entry.fen.clone(), max_ply);
         let expected = 2 * n - 1;
-        // Compare moves, not strings: EPD writes castling as `e1g1` while the
-        // engine renders it as king-takes-own-rook (`e1h1`).
         let (distance, pv_ok) = if entry.pv.is_empty() {
             (position.mate_distance(), true)
         } else {
