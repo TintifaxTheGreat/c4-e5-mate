@@ -47,7 +47,7 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         remaining: usize,
-        cache: &mut HashMap<(u64, usize), Option<usize>>,
+        cache: &mut HashMap<u64, usize>,
     ) -> Option<usize> {
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
@@ -59,9 +59,11 @@ impl Position {
             return None;
         }
 
-        let key = (board.hash(), remaining);
-        if let Some(v) = cache.get(&key) {
-            return *v;
+        let key = board.hash();
+        if let Some(&d) = cache.get(&key) {
+            // An exact distance is horizon-independent, but it is only an
+            // answer for THIS query if it fits inside the remaining horizon.
+            return if d <= remaining { Some(d) } else { None };
         }
 
         let result: Option<usize> = if is_alpha {
@@ -114,8 +116,8 @@ impl Position {
         // Cache only successful nodes. A cached `None` is a bound, not a fact:
         // it means only "no mate within this horizon", and dropping it costs a
         // re-search, never a wrong answer.
-        if result.is_some() {
-            cache.insert(key, result);
+        if let Some(d) = result {
+            cache.insert(key, d);
         }
         result
     }
@@ -126,14 +128,35 @@ impl Position {
     /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
     /// for a correct `bm #N`. No lines are enumerated.
     pub fn mate_distance(&self) -> Option<usize> {
-        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        let mut cache = HashMap::<u64, usize>::new();
         self.distance_with(&mut cache)
+    }
+
+    /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
+    /// one memo, and returns the forced-mate distance in plies.
+    ///
+    /// The first horizon that yields a value is the exact minimum: at horizon
+    /// `d` the search returns `Some(v)` with `v <= d`, the previous iteration at
+    /// `d - 2` returned `None`, so nothing shorter exists, and distances from an
+    /// alpha root are odd. Hence `v == d`; no minimality check is needed.
+    ///
+    /// Sharing the memo across iterations is what makes this cheap and is sound
+    /// because the memo holds only exact distances, which are horizon-
+    /// independent: a value proven at a shallower horizon is valid at a deeper
+    /// one.
+    fn search_distance(&self, cache: &mut HashMap<u64, usize>) -> Option<usize> {
+        for d in (1..=self.max_ply).step_by(2) {
+            if let Some(v) = self.eval_node(&self.board, true, d, cache) {
+                return Some(v);
+            }
+        }
+        None
     }
 
     /// Returns the forced-mate distance in plies, or `None` if there is no
     /// forced mate within `max_ply`, using the supplied memo.
-    fn distance_with(&self, cache: &mut HashMap<(u64, usize), Option<usize>>) -> Option<usize> {
-        self.eval_node(&self.board, true, self.max_ply, cache)
+    fn distance_with(&self, cache: &mut HashMap<u64, usize>) -> Option<usize> {
+        self.search_distance(cache)
     }
 
     /// Returns true if `moves` is an optimal forced-mate line from this
@@ -148,17 +171,13 @@ impl Position {
     /// its position, and the line must end in checkmate with the final
     /// position's distance being 0.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
-        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        let mut cache = HashMap::<u64, usize>::new();
         self.verify_line_with(moves, &mut cache)
     }
 
     /// Returns true if `moves` is an optimal forced-mate line from this
     /// position, using the supplied memo.
-    fn verify_line_with(
-        &self,
-        moves: &[Move],
-        cache: &mut HashMap<(u64, usize), Option<usize>>,
-    ) -> bool {
+    fn verify_line_with(&self, moves: &[Move], cache: &mut HashMap<u64, usize>) -> bool {
         let Some(root_distance) = self.eval_node(&self.board, true, self.max_ply, cache) else {
             return false;
         };
@@ -189,7 +208,7 @@ impl Position {
     /// Returns the forced-mate distance and whether `moves` is an optimal
     /// line, sharing a single memo between the two.
     pub fn check_line(&self, moves: &[Move]) -> (Option<usize>, bool) {
-        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        let mut cache = HashMap::<u64, usize>::new();
         let distance = self.distance_with(&mut cache);
         let ok = self.verify_line_with(moves, &mut cache);
         (distance, ok)
@@ -201,7 +220,7 @@ impl Position {
     /// Returns all lines that force mate within the horizon. An empty
     /// `ChessLines` means no forced mate was found within that horizon.
     pub fn get_solutions(&self) -> ChessLines {
-        let mut cache = HashMap::<(u64, usize), Option<usize>>::new();
+        let mut cache = HashMap::<u64, usize>::new();
         let target_depth = match self.eval_node(&self.board, true, self.max_ply, &mut cache) {
             Some(d) => d,
             None => return ChessLines(Vec::new()),
@@ -244,7 +263,7 @@ impl Position {
         solutions: &mut Vec<Vec<Move>>,
         is_alpha: bool,
         to_mate: usize,
-        cache: &HashMap<(u64, usize), Option<usize>>,
+        cache: &HashMap<u64, usize>,
     ) {
         if board.status() == GameStatus::Won {
             if !is_alpha {
@@ -253,24 +272,30 @@ impl Position {
             return;
         }
 
-        let remaining = self.max_ply - path.len();
-
         board.generate_moves(|moves| {
             for mv in moves {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
 
                 let child_value = cache
-                    .get(&(child.hash(), remaining - 1))
+                    .get(&child.hash())
                     .copied()
-                    .flatten()
                     .or_else(|| (is_alpha && child.status() == GameStatus::Won).then_some(0));
 
                 let Some(child_value) = child_value else {
                     continue;
                 };
 
-                if is_alpha && child_value != to_mate - 1 {
+                // The mating side must pick a fastest mate. The defender is
+                // free, but a defender node of distance `to_mate` has every
+                // child at distance <= to_mate - 1 by construction, so a larger
+                // value cannot belong to this line. With a hash-only memo the
+                // lookup is horizon-independent, so this bound must be explicit.
+                if is_alpha {
+                    if child_value != to_mate - 1 {
+                        continue;
+                    }
+                } else if child_value > to_mate - 1 {
                     continue;
                 }
 
