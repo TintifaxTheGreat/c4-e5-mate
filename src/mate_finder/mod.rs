@@ -6,3 +6,6 @@ pub mod types;
 
 /// The `Position` type and its forced-mate search.
 pub mod position;
+
+/// Lenient EPD parser for mate-track style files.
+pub mod epd;
