@@ -387,6 +387,74 @@ impl Position {
         node_index
     }
 
+    /// Returns one optimal forced-mate line, or `None` if there is no forced
+    /// mate within `max_ply`.
+    ///
+    /// Walks a single line greedily from the root rather than enumerating the
+    /// whole solution set, which is exponential in the number of defender moves
+    /// and makes this the only viable way to obtain one line at depth.
+    ///
+    /// One memo is shared across the whole walk, as in [`Position::solution_graph`].
+    /// At a mating-side node the first child whose distance is exactly one less
+    /// than the node's is taken; at a defender node any child that has a
+    /// distance at all is taken. The line ends when the distance reaches 0,
+    /// which is checkmate.
+    pub fn principal_variation(&self) -> Option<Vec<Move>> {
+        let mut cache = HashMap::<u64, Entry>::new();
+        let root_distance = self.search_distance(&mut cache)?;
+        let mut line = Vec::new();
+        let mut board = self.board.clone();
+        let mut distance = root_distance;
+        let mut is_alpha = true;
+        while distance > 0 {
+            let mut chosen_move = None;
+            let mut chosen_child = None;
+            let mut chosen_value = 0;
+            let mut best_value = 0;
+            let current = board.clone();
+            current.generate_moves(|moves| {
+                for mv in moves {
+                    let mut child = current.clone();
+                    child.play_unchecked(mv);
+                    let memoised = cache
+                        .get(&child.hash())
+                        .and_then(|entry| entry.exact)
+                        .map(|exact| exact as usize);
+                    let value = match memoised {
+                        Some(v) => Some(v),
+                        None => self.eval_node(&child, !is_alpha, distance - 1, &mut cache),
+                    };
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    if is_alpha {
+                        if value != distance - 1 {
+                            continue;
+                        }
+                        chosen_move = Some(mv);
+                        chosen_child = Some(child);
+                        chosen_value = value;
+                        return true;
+                    } else {
+                        if value > best_value {
+                            best_value = value;
+                            chosen_move = Some(mv);
+                            chosen_child = Some(child);
+                            chosen_value = value;
+                        }
+                    }
+                }
+                false
+            });
+            let mv = chosen_move.expect("a node with a distance always has a following child");
+            line.push(mv);
+            board = chosen_child.expect("chosen move has a child board");
+            distance = chosen_value;
+            is_alpha = !is_alpha;
+        }
+        Some(line)
+    }
+
     /// Streams every forced-mate line available to the side to move within
     /// `max_ply`, calling `f` once per line as it is found.
     ///
@@ -628,5 +696,38 @@ mod tests {
         let child = graph.nodes[0].edges[0].1 as usize;
         assert_eq!(graph.nodes[child].distance, 0);
         assert!(graph.nodes[child].edges.is_empty());
+    }
+
+    /// The principal variation of the K+Q mate-in-4 is a seven-ply line that
+    /// `verify_line` accepts, and it starts with one of the two known optimal
+    /// first moves.
+    #[test]
+    fn principal_variation_is_verified_optimal_line_for_mate_in_4() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let pv = p.principal_variation().expect("forced mate");
+        assert_eq!(pv.len(), 7);
+        assert!(p.verify_line(&pv));
+        let first = pv[0].to_string();
+        assert!(
+            first == "d4d5" || first == "g5f5",
+            "unexpected first move {first}"
+        );
+    }
+
+    /// A three-ply horizon cannot see the seven-ply mate, so no line exists.
+    #[test]
+    fn principal_variation_is_none_below_true_distance() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 3);
+        assert_eq!(p.principal_variation(), None);
+    }
+
+    /// A one-ply mate yields a one-move line that `verify_line` accepts.
+    #[test]
+    fn principal_variation_is_single_move_for_mate_in_1() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1);
+        let pv = p.principal_variation().expect("forced mate");
+        assert_eq!(pv.len(), 1);
+        assert!(p.verify_line(&pv));
     }
 }

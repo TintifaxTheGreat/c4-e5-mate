@@ -13,6 +13,9 @@
 //! file destination and to stderr when the solution itself goes to stdout, so
 //! the two streams never interleave.
 
+#[allow(dead_code)]
+mod cmd;
+
 use c4_e5_mate::mate_finder::output::{write_dot, write_pgn};
 use c4_e5_mate::mate_finder::position::Position;
 use log::{info, LevelFilter};
