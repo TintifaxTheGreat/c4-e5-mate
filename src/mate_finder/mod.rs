@@ -9,3 +9,6 @@ pub mod position;
 
 /// Lenient EPD parser for mate-track style files.
 pub mod epd;
+
+/// Writers for the three solution output formats.
+pub mod output;
