@@ -1,4 +1,5 @@
 use c4_e5_mate::mate_finder::constants::DEFAULT_MAX_PLY;
+use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::Position;
 use cozy_chess::{util, Board};
 use log::{error, info};
@@ -70,21 +71,31 @@ impl Uci {
                     self.board = Board::default();
                 }
                 "fen" => {
-                    let mut fen = String::new();
-                    for _ in 0..6 {
-                        match args.next() {
-                            Some(s) => fen.push_str(&format!("{s} ")),
-                            None => {
-                                error!("No FEN found");
-                                return;
-                            }
+                    let mut fields = Vec::new();
+                    for s in args.by_ref() {
+                        if s == "moves" {
+                            break;
+                        }
+                        fields.push(s);
+                        if fields.len() >= 6 {
+                            break;
                         }
                     }
-                    fen.pop();
-                    match Board::from_str(&fen) {
-                        Ok(b) => self.board = b,
+                    if fields.is_empty() {
+                        error!("No FEN found");
+                        return;
+                    }
+                    let fen = fields.join(" ");
+                    match normalise(&fen) {
+                        Ok(normalised) => match Board::from_str(&normalised) {
+                            Ok(b) => self.board = b,
+                            Err(e) => {
+                                self.send_string(&format!("info string FEN not valid: {e}"));
+                                return;
+                            }
+                        },
                         Err(e) => {
-                            error!("FEN not valid: {e}");
+                            self.send_string(&format!("info string {e}"));
                             return;
                         }
                     }

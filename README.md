@@ -45,15 +45,47 @@ Three semantics are worth knowing because they surprise people:
 
 ## Binaries
 
-- **`c4-e5-mate`** (`src/main.rs`) solves a hard-coded position and prints the
-  elapsed time and every mate line.
-- **`epd_suite`** (`src/bin/epd_suite.rs`) runs the engine over a mate-track EPD
-  file. The `epd` module parses each line's FEN and `bm #N` / `PV` opcodes and
-  resolves the principal variation against the engine's legal moves.
+- **`c4-e5-mate`** (`src/main.rs`) is the single entry point. With arguments it
+  runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release --bin epd_suite -- <file> [--max-mate N] [--limit N] [--verbose]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress]
+cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
 ```
+
+A bare argument is a value; a value prefixed with `@` is read from a file.
+
+### Output formats
+
+`--format` defaults to **`best`**, which reports the mate distance once followed
+by every root move that achieves it:
+
+```console
+$ cargo run --release -- --fen "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1" --max-ply 7
+mate in 4
+Qd5
+Kf5
+```
+
+Moves are in standard algebraic notation. The distance is printed once because
+it is a property of the position, not of any one move: every move listed mates
+in the same minimum number of moves. A position with no forced mate inside the
+horizon reports `no forced mate within N plies`.
+
+The remaining formats are `lines` (every forced-mate line, one per line), `pgn`
+(a move tree using PGN recursive annotation variations) and `dot` (the solution
+DAG as Graphviz input).
+
+**All formats write to standard output** unless `--out FILE` redirects them;
+`--out -` names standard output explicitly. Progress and summary reporting moves
+to standard error whenever standard output is carrying the solution, so piping
+stays clean.
+
+When stderr is a terminal, a progress bar is drawn in place while the search
+runs. It shows the current depth, an estimated percentage (from the growth
+ratio between completed depths), and an estimate of the time remaining. When
+stderr is not a terminal, no bar is drawn and output stays clean. `--no-progress`
+suppresses the bar even on a terminal.
 
 > **Warning:** a single deep position can allocate gigabytes. Use `--max-mate`
 > and `--limit` to bound how deep and how many positions are attempted.

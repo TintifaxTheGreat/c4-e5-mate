@@ -374,8 +374,8 @@ fn speed_vs_reference() {
     ];
 
     println!(
-        "{:22} {:>4} {:>12} {:>12} {:>9}  {}",
-        "case", "ply", "engine", "reference", "ratio", "lines"
+        "{:22} {:>4} {:>12} {:>12} {:>9}  lines",
+        "case", "ply", "engine", "reference", "ratio"
     );
     for (fen, ply, name) in CASES {
         let t = std::time::Instant::now();

@@ -3,6 +3,7 @@ use super::types::{ChessLines, ChessMoves};
 use cozy_chess::{Board, GameStatus, Move};
 use hashbrown::HashMap;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 /// A chess position together with a search depth.
 ///
@@ -46,6 +47,14 @@ pub struct SolutionNode {
 pub struct SolutionGraph {
     /// The nodes, with node 0 being the root position.
     pub nodes: Vec<SolutionNode>,
+}
+
+/// Progress reported by the iterative-deepening driver.
+pub enum ProgressEvent {
+    /// Emitted before the search at `depth` begins.
+    DepthStarted { depth: usize, max_ply: usize },
+    /// Emitted after the search at `depth` completes, with its wall-clock duration.
+    DepthFinished { depth: usize, elapsed: Duration },
 }
 
 pub struct Position {
@@ -203,6 +212,22 @@ impl Position {
         self.distance_with(&mut cache)
     }
 
+    /// Returns the forced-mate distance in plies, reporting progress via the
+    /// callback as the iterative-deepening search proceeds.
+    ///
+    /// The callback receives a [`ProgressEvent::DepthStarted`] before each
+    /// depth is searched and a [`ProgressEvent::DepthFinished`] after it
+    /// completes. The search stops at the first depth that yields a value, so
+    /// no events are emitted for depths beyond the mate distance. The result
+    /// is identical to [`Position::mate_distance`].
+    pub fn mate_distance_with_progress(
+        &self,
+        mut on_progress: impl FnMut(ProgressEvent),
+    ) -> Option<usize> {
+        let mut cache = HashMap::<u64, Entry>::new();
+        self.search_distance_with_progress(&mut cache, Some(&mut on_progress))
+    }
+
     /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
     /// one memo, and returns the forced-mate distance in plies.
     ///
@@ -216,8 +241,38 @@ impl Position {
     /// independent: a value proven at a shallower horizon is valid at a deeper
     /// one.
     fn search_distance(&self, cache: &mut HashMap<u64, Entry>) -> Option<usize> {
+        self.search_distance_with_progress(cache, None)
+    }
+
+    /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
+    /// one memo, and returns the forced-mate distance in plies, reporting
+    /// progress via the optional callback.
+    ///
+    /// The callback, if present, receives a [`ProgressEvent::DepthStarted`]
+    /// before each depth is searched and a [`ProgressEvent::DepthFinished`]
+    /// after it completes. The search stops at the first depth that yields a
+    /// value, so no events are emitted for depths beyond the mate distance.
+    fn search_distance_with_progress(
+        &self,
+        cache: &mut HashMap<u64, Entry>,
+        mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
+    ) -> Option<usize> {
         for d in (1..=self.max_ply).step_by(2) {
-            if let Some(v) = self.eval_node(&self.board, true, d, cache) {
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(ProgressEvent::DepthStarted {
+                    depth: d,
+                    max_ply: self.max_ply,
+                });
+            }
+            let start = Instant::now();
+            let result = self.eval_node(&self.board, true, d, cache);
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(ProgressEvent::DepthFinished {
+                    depth: d,
+                    elapsed: start.elapsed(),
+                });
+            }
+            if let Some(v) = result {
                 return Some(v);
             }
         }
@@ -455,6 +510,57 @@ impl Position {
         Some(line)
     }
 
+    /// Returns the forced-mate distance in plies together with every root move
+    /// that achieves it, or `None` if there is no forced mate within `max_ply`.
+    ///
+    /// All returned moves are equally good: each mates in exactly the same
+    /// number of plies, which is the minimum, so the distance is reported once
+    /// for the whole set rather than per move.
+    ///
+    /// Only the root is expanded, so this costs one search plus one ply of
+    /// re-evaluation, unlike [`Position::for_each_solution`], whose cost is
+    /// exponential in the number of defender moves.
+    pub fn best_moves(&self) -> Option<(usize, Vec<Move>)> {
+        self.best_moves_with_progress(|_| {})
+    }
+
+    /// Returns the forced-mate distance in plies and every root move achieving
+    /// it, reporting search progress via the callback.
+    ///
+    /// The callback is driven by the iterative deepening described on
+    /// [`Position::mate_distance_with_progress`]. The result is identical to
+    /// [`Position::best_moves`]; sharing one memo between the search and the
+    /// root expansion is what keeps the second phase to a single ply of work.
+    pub fn best_moves_with_progress(
+        &self,
+        mut on_progress: impl FnMut(ProgressEvent),
+    ) -> Option<(usize, Vec<Move>)> {
+        let mut cache = HashMap::<u64, Entry>::new();
+        let root_distance =
+            self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
+        let mut best = Vec::new();
+        let root = self.board.clone();
+        root.generate_moves(|moves| {
+            for mv in moves {
+                let mut child = root.clone();
+                child.play_unchecked(mv);
+                let memoised = cache
+                    .get(&child.hash())
+                    .and_then(|entry| entry.exact)
+                    .map(|exact| exact as usize);
+                let value = match memoised {
+                    Some(v) => Some(v),
+                    None => self.eval_node(&child, false, root_distance - 1, &mut cache),
+                };
+                if value == Some(root_distance - 1) {
+                    best.push(mv);
+                }
+            }
+            false
+        });
+        Some((root_distance, best))
+    }
+
     /// Streams every forced-mate line available to the side to move within
     /// `max_ply`, calling `f` once per line as it is found.
     ///
@@ -670,6 +776,47 @@ mod tests {
     }
 
     #[test]
+    fn best_moves_returns_every_optimal_root_move() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let (plies, moves) = p.best_moves().expect("forced mate");
+        assert_eq!(plies, 7);
+        let mut rendered: Vec<String> = moves
+            .iter()
+            .map(|m| cozy_chess::util::display_uci_move(&p.board, *m).to_string())
+            .collect();
+        rendered.sort();
+        assert_eq!(rendered, vec!["d4d5".to_string(), "g5f5".to_string()]);
+    }
+
+    #[test]
+    fn best_moves_match_the_first_moves_of_every_solution_line() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let (_, moves) = p.best_moves().expect("forced mate");
+        let mut from_best: Vec<String> = moves.iter().map(|m| m.to_string()).collect();
+        from_best.sort();
+        from_best.dedup();
+        let mut from_lines = Vec::new();
+        p.for_each_solution(|line| from_lines.push(line[0].to_string()));
+        from_lines.sort();
+        from_lines.dedup();
+        assert_eq!(from_best, from_lines);
+    }
+
+    #[test]
+    fn best_moves_without_a_mate_is_none() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 3);
+        assert_eq!(p.best_moves(), None);
+    }
+
+    #[test]
+    fn best_moves_agrees_with_mate_distance() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
+        let (plies, moves) = p.best_moves().expect("forced mate");
+        assert_eq!(Some(plies), p.mate_distance());
+        assert!(!moves.is_empty());
+    }
+
+    #[test]
     fn solution_graph_edges_decrease_distance() {
         let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
         let graph = p.solution_graph().expect("forced mate");
@@ -729,5 +876,69 @@ mod tests {
         let pv = p.principal_variation().expect("forced mate");
         assert_eq!(pv.len(), 1);
         assert!(p.verify_line(&pv));
+    }
+
+    /// A mate at depth 7 stops the deepening, so the events interleave
+    /// `Started{1}, Finished{1}, Started{3}, Finished{3}, Started{5},
+    /// Finished{5}, Started{7}, Finished{7}` and nothing beyond.
+    #[test]
+    fn progress_events_stop_at_mate_depth() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let mut events = Vec::new();
+        let result = p.mate_distance_with_progress(|e| events.push(e));
+        assert_eq!(result, Some(7));
+        let sequence: Vec<(bool, usize)> = events
+            .iter()
+            .map(|e| match e {
+                ProgressEvent::DepthStarted { depth, .. } => (true, *depth),
+                ProgressEvent::DepthFinished { depth, .. } => (false, *depth),
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (true, 1),
+                (false, 1),
+                (true, 3),
+                (false, 3),
+                (true, 5),
+                (false, 5),
+                (true, 7),
+                (false, 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_events_report_all_depths_when_no_mate() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 3);
+        let mut events = Vec::new();
+        let result = p.mate_distance_with_progress(|e| events.push(e));
+        assert_eq!(result, None);
+        let started: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProgressEvent::DepthStarted { depth, .. } => Some(*depth),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![1, 3]);
+        let finished: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProgressEvent::DepthFinished { depth, .. } => Some(*depth),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished, vec![1, 3]);
+    }
+
+    #[test]
+    fn progress_result_matches_mate_distance() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let plain = p.mate_distance();
+        let mut events = Vec::new();
+        let with_progress = p.mate_distance_with_progress(|e| events.push(e));
+        assert_eq!(plain, with_progress);
     }
 }

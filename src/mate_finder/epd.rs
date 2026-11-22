@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+use crate::mate_finder::fen::normalise;
 use cozy_chess::{Board, Move};
 
 /// One parsed EPD record.
@@ -93,8 +94,7 @@ fn parse_line_at(line: &str, line_no: usize) -> Result<EpdEntry, EpdError> {
         }
     }
     let rest = tokens.collect::<Vec<_>>().join(" ");
-    let fen = format!("{} 0 1", fen_parts.join(" "));
-    Board::from_str(&fen).map_err(|e| err(format!("invalid FEN: {}", e)))?;
+    let fen = normalise(&fen_parts.join(" ")).map_err(|e| err(e.reason))?;
 
     let mut mate_in: Option<i32> = None;
     let mut pv: Vec<String> = Vec::new();
