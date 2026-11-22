@@ -2,6 +2,8 @@ use super::constants::*;
 use super::types::{ChessLines, ChessMoves};
 use cozy_chess::{Board, GameStatus, Move};
 use hashbrown::HashMap;
+use std::cell::Cell;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,36 @@ struct Entry {
     exact: Option<u16>,
     failed_depth: u16,
 }
+
+/// A `Hasher` that returns the 64-bit key unchanged.
+///
+/// Valid only because the memo key is a Zobrist hash, which is uniformly
+/// distributed across all 64 bits. `hashbrown` takes the high 7 bits as a
+/// control tag and the low bits as the bucket index, so the key must be
+/// uniform in both — true of a Zobrist hash, but not of structured keys such
+/// as sequential integers. A pass-through hasher over such keys would cluster
+/// catastrophically; keep this type private to the memo so it cannot become a
+/// general-purpose utility.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | b as u64;
+        }
+    }
+
+    fn write_u64(&mut self, int: u64) {
+        self.0 = int;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Memo = HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>;
 
 /// One position in the solution DAG.
 pub struct SolutionNode {
@@ -62,6 +94,18 @@ pub struct Position {
     pub max_ply: usize,
     /// The position being solved.
     pub board: Board,
+    pub probes: Cell<u64>,
+    pub exact_hits: Cell<u64>,
+    pub failed_hits: Cell<u64>,
+    pub misses: Cell<u64>,
+    pub inserts: Cell<u64>,
+    pub insert_skips: Cell<u64>,
+    pub nodes: Cell<u64>,
+    pub peak_entries: Cell<u64>,
+    /// Nodes whose remaining horizon is below this value are not memoised.
+    /// The default of 1 inserts every non-terminal node, reproducing the
+    /// unfiltered table; raising it trades memory for recomputation.
+    min_cache_horizon: usize,
 }
 
 impl Position {
@@ -73,9 +117,34 @@ impl Position {
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
-            Ok(board) => Self { max_ply, board },
+            Ok(board) => Self {
+                max_ply,
+                board,
+                probes: Cell::new(0),
+                exact_hits: Cell::new(0),
+                failed_hits: Cell::new(0),
+                misses: Cell::new(0),
+                inserts: Cell::new(0),
+                insert_skips: Cell::new(0),
+                nodes: Cell::new(0),
+                peak_entries: Cell::new(0),
+                min_cache_horizon: 1,
+            },
             Err(_) => panic!("FEN not valid"),
         }
+    }
+
+    /// Sets the minimum remaining horizon at which a node may be memoised.
+    ///
+    /// A node whose query horizon is below this value is not inserted, so the
+    /// table keeps only entries that answer questions more expensive than a
+    /// move generation to recompute. The default is 1, which inserts every
+    /// non-terminal node. Omitting an insert is always safe: a later miss
+    /// triggers a real search and returns the same answer, so no false fact can
+    /// enter the memo.
+    pub fn with_min_cache_horizon(mut self, horizon: usize) -> Self {
+        self.min_cache_horizon = horizon;
+        self
     }
 
     /// Evaluate a position to get its forced-mate distance in plies.
@@ -102,6 +171,13 @@ impl Position {
     /// narrowed horizon yields a correspondingly weaker bound, which is safe:
     /// it simply permits fewer future hits.
     ///
+    /// A node whose remaining horizon is below the position's minimum cache
+    /// horizon is not inserted at all, whether it succeeded or failed. This is
+    /// safe by invariant I3: a later query for the same position simply misses
+    /// and searches again, returning the same answer. It costs time only, and
+    /// it keeps the table's largest and least valuable rows — the shallowest
+    /// horizons — out of memory.
+    ///
     /// A `GameStatus::Won` board means the side to move is checkmated, which is
     /// a solution only when the defender is the one mated: on an alpha node it
     /// is the mating side that has been mated, which loses the line rather than
@@ -112,7 +188,7 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         remaining: usize,
-        cache: &mut HashMap<u64, Entry>,
+        cache: &mut Memo,
     ) -> Option<usize> {
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
@@ -124,9 +200,12 @@ impl Position {
             return None;
         }
 
+        self.nodes.set(self.nodes.get() + 1);
         let key = board.hash();
+        self.probes.set(self.probes.get() + 1);
         if let Some(entry) = cache.get(&key).copied() {
             if let Some(exact) = entry.exact {
+                self.exact_hits.set(self.exact_hits.get() + 1);
                 let exact = exact as usize;
                 return if exact <= remaining {
                     Some(exact)
@@ -135,9 +214,11 @@ impl Position {
                 };
             }
             if entry.failed_depth as usize >= remaining {
+                self.failed_hits.set(self.failed_hits.get() + 1);
                 return None;
             }
         }
+        self.misses.set(self.misses.get() + 1);
 
         let result: Option<usize> = if is_alpha {
             let mut min_d = usize::MAX;
@@ -191,7 +272,13 @@ impl Position {
             }
         };
 
+        if remaining < self.min_cache_horizon {
+            self.insert_skips.set(self.insert_skips.get() + 1);
+            return result;
+        }
+
         let entry = cache.entry(key).or_default();
+        self.inserts.set(self.inserts.get() + 1);
         match result {
             Some(d) => entry.exact = Some(d.min(u16::MAX as usize) as u16),
             None => {
@@ -208,7 +295,7 @@ impl Position {
     /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
     /// for a correct `bm #N`. No lines are enumerated.
     pub fn mate_distance(&self) -> Option<usize> {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         self.distance_with(&mut cache)
     }
 
@@ -224,7 +311,7 @@ impl Position {
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<usize> {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         self.search_distance_with_progress(&mut cache, Some(&mut on_progress))
     }
 
@@ -240,7 +327,7 @@ impl Position {
     /// because the memo holds only exact distances, which are horizon-
     /// independent: a value proven at a shallower horizon is valid at a deeper
     /// one.
-    fn search_distance(&self, cache: &mut HashMap<u64, Entry>) -> Option<usize> {
+    fn search_distance(&self, cache: &mut Memo) -> Option<usize> {
         self.search_distance_with_progress(cache, None)
     }
 
@@ -254,7 +341,7 @@ impl Position {
     /// value, so no events are emitted for depths beyond the mate distance.
     fn search_distance_with_progress(
         &self,
-        cache: &mut HashMap<u64, Entry>,
+        cache: &mut Memo,
         mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
     ) -> Option<usize> {
         for d in (1..=self.max_ply).step_by(2) {
@@ -266,6 +353,10 @@ impl Position {
             }
             let start = Instant::now();
             let result = self.eval_node(&self.board, true, d, cache);
+            let live = cache.len() as u64;
+            if live > self.peak_entries.get() {
+                self.peak_entries.set(live);
+            }
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(ProgressEvent::DepthFinished {
                     depth: d,
@@ -281,7 +372,7 @@ impl Position {
 
     /// Returns the forced-mate distance in plies, or `None` if there is no
     /// forced mate within `max_ply`, using the supplied memo.
-    fn distance_with(&self, cache: &mut HashMap<u64, Entry>) -> Option<usize> {
+    fn distance_with(&self, cache: &mut Memo) -> Option<usize> {
         self.search_distance(cache)
     }
 
@@ -297,7 +388,7 @@ impl Position {
     /// its position, and the line must end in checkmate with the final
     /// position's distance being 0.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         self.verify_line_with(moves, &mut cache)
     }
 
@@ -306,7 +397,7 @@ impl Position {
     ///
     /// A line longer than the search horizon cannot be an optimal mate line, so
     /// it is rejected up front.
-    fn verify_line_with(&self, moves: &[Move], cache: &mut HashMap<u64, Entry>) -> bool {
+    fn verify_line_with(&self, moves: &[Move], cache: &mut Memo) -> bool {
         if moves.len() > self.max_ply {
             return false;
         }
@@ -340,7 +431,7 @@ impl Position {
     /// Returns the forced-mate distance and whether `moves` is an optimal
     /// line, sharing a single memo between the two.
     pub fn check_line(&self, moves: &[Move]) -> (Option<usize>, bool) {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         let distance = self.distance_with(&mut cache);
         let ok = self.verify_line_with(moves, &mut cache);
         (distance, ok)
@@ -363,7 +454,7 @@ impl Position {
     /// every child whose distance is at most one less. Distance strictly
     /// decreases along every edge, so the graph is acyclic.
     pub fn solution_graph(&self) -> Option<SolutionGraph> {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         let root_distance = self.search_distance(&mut cache)?;
         let mut graph = SolutionGraph { nodes: Vec::new() };
         let mut index = HashMap::<u64, u32>::new();
@@ -391,7 +482,7 @@ impl Position {
         is_alpha: bool,
         graph: &mut SolutionGraph,
         index: &mut HashMap<u64, u32>,
-        cache: &mut HashMap<u64, Entry>,
+        cache: &mut Memo,
     ) -> u32 {
         let hash = board.hash();
         if let Some(&existing) = index.get(&hash) {
@@ -455,7 +546,7 @@ impl Position {
     /// distance at all is taken. The line ends when the distance reaches 0,
     /// which is checkmate.
     pub fn principal_variation(&self) -> Option<Vec<Move>> {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         let root_distance = self.search_distance(&mut cache)?;
         let mut line = Vec::new();
         let mut board = self.board.clone();
@@ -535,7 +626,7 @@ impl Position {
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<(usize, Vec<Move>)> {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         let root_distance =
             self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
         let mut best = Vec::new();
@@ -577,7 +668,7 @@ impl Position {
     ///
     /// `f` is never called if there is no forced mate within `max_ply`.
     pub fn for_each_solution(&self, mut f: impl FnMut(&[Move])) {
-        let mut cache = HashMap::<u64, Entry>::new();
+        let mut cache = Memo::default();
         let Some(target_depth) = self.search_distance(&mut cache) else {
             return;
         };
@@ -640,7 +731,7 @@ impl Position {
         emit: &mut F,
         is_alpha: bool,
         to_mate: usize,
-        cache: &mut HashMap<u64, Entry>,
+        cache: &mut Memo,
     ) {
         if board.status() == GameStatus::Won {
             if !is_alpha {
@@ -686,6 +777,15 @@ impl Default for Position {
         Self {
             max_ply: DEFAULT_MAX_PLY,
             board: Board::default(),
+            probes: Cell::new(0),
+            exact_hits: Cell::new(0),
+            failed_hits: Cell::new(0),
+            misses: Cell::new(0),
+            inserts: Cell::new(0),
+            insert_skips: Cell::new(0),
+            nodes: Cell::new(0),
+            peak_entries: Cell::new(0),
+            min_cache_horizon: 1,
         }
     }
 }
@@ -720,6 +820,16 @@ mod tests {
     fn mate_distance_is_none_below_true_distance() {
         let p = Position::new(MATE_IN_2_FEN.to_string(), 1);
         assert_eq!(p.mate_distance(), None);
+    }
+
+    /// Omitting shallow inserts must not change the answer: the skipped nodes
+    /// are re-searched on the next miss, and the distance is still exact.
+    #[test]
+    fn min_cache_horizon_skips_inserts_without_changing_distance() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3).with_min_cache_horizon(3);
+        assert_eq!(p.mate_distance(), Some(3));
+        assert!(p.insert_skips.get() > 0);
+        assert!(p.inserts.get() < p.misses.get());
     }
 
     #[test]

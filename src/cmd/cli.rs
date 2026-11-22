@@ -41,6 +41,8 @@ struct FenOptions {
     format: Format,
     out: Option<PathBuf>,
     no_progress: bool,
+    stats: bool,
+    min_cache_horizon: usize,
 }
 
 struct EpdOptions {
@@ -52,7 +54,7 @@ struct EpdOptions {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N]"
     );
     eprintln!("       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]");
     std::process::exit(2);
@@ -78,6 +80,8 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut format: Option<Format> = None;
     let mut out: Option<PathBuf> = None;
     let mut no_progress = false;
+    let mut stats = false;
+    let mut min_cache_horizon: Option<usize> = None;
     let mut epd_file: Option<String> = None;
     let mut max_mate: Option<i32> = None;
     let mut limit: Option<usize> = None;
@@ -139,6 +143,27 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 }
                 no_progress = true;
             }
+            "--stats" => {
+                if epd_file.is_some() {
+                    return Err("--stats belongs to --fen mode, not --epd mode".to_string());
+                }
+                stats = true;
+            }
+            "--min-cache-horizon" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing value for --min-cache-horizon".to_string())?;
+                if epd_file.is_some() {
+                    return Err(
+                        "--min-cache-horizon belongs to --fen mode, not --epd mode".to_string()
+                    );
+                }
+                min_cache_horizon = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("invalid --min-cache-horizon: {}", value))?,
+                );
+            }
             "--epd" => {
                 let value = args
                     .next()
@@ -194,6 +219,8 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 format: format.unwrap_or(Format::Best),
                 out,
                 no_progress,
+                stats,
+                min_cache_horizon: min_cache_horizon.unwrap_or(1),
             };
             run_fen_mode(&opts);
         })),
@@ -246,6 +273,20 @@ fn progress_for(opts: &FenOptions) -> Progress {
     progress
 }
 
+fn print_stats(position: &Position) {
+    eprintln!(
+        "stats: nodes={} probes={} exact_hits={} failed_hits={} misses={} inserts={} insert_skips={} peak_entries={}",
+        position.nodes.get(),
+        position.probes.get(),
+        position.exact_hits.get(),
+        position.failed_hits.get(),
+        position.misses.get(),
+        position.inserts.get(),
+        position.insert_skips.get(),
+        position.peak_entries.get(),
+    );
+}
+
 /// Reports the forced-mate distance once, then every root move that achieves
 /// it, one per line in standard algebraic notation.
 ///
@@ -254,7 +295,8 @@ fn progress_for(opts: &FenOptions) -> Progress {
 /// it per move would be noise.
 fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
-    let position = Position::new(opts.fen.clone(), opts.max_ply);
+    let position = Position::new(opts.fen.clone(), opts.max_ply)
+        .with_min_cache_horizon(opts.min_cache_horizon);
     let mut progress = progress_for(opts);
 
     let found = position.best_moves_with_progress(|event| match event {
@@ -263,6 +305,10 @@ fn run_best_mode(opts: &FenOptions) {
     });
 
     progress.finish();
+
+    if opts.stats {
+        print_stats(&position);
+    }
 
     let (mut out, _label) = open_destination(&destination);
     match found {
@@ -290,7 +336,8 @@ fn run_fen_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
     let to_stdout = matches!(destination, Destination::Stdout);
     let time_start = time::Instant::now();
-    let position = Position::new(opts.fen.clone(), opts.max_ply);
+    let position = Position::new(opts.fen.clone(), opts.max_ply)
+        .with_min_cache_horizon(opts.min_cache_horizon);
 
     let mut progress = progress_for(opts);
 
@@ -300,6 +347,10 @@ fn run_fen_mode(opts: &FenOptions) {
     });
 
     progress.finish();
+
+    if opts.stats {
+        print_stats(&position);
+    }
 
     let (mut out, label) = open_destination(&destination);
 
