@@ -1,22 +1,19 @@
-//! Binary entry point: sets up file logging, then finds and prints the
-//! forced-mate lines for a hard-coded test position.
+//! Binary entry point: sets up file logging, then dispatches to the CLI or
+//! UCI loop depending on whether arguments were supplied.
 
-use c4_e5_mate::mate_finder::position::Position;
+mod cmd;
+
 use log::{info, LevelFilter};
-use std::time;
 
 fn main() {
     match simple_logging::log_to_file("c4-e5-mate.log", LevelFilter::Info) {
         Ok(_) => {
             info!("Startup completed.");
-            let fen = "4k3/8/8/8/8/8/8/3RK3 w - - 0 1";
-            let time_start = time::Instant::now();
-            let position = Position::new(fen.to_string(), 99);
-
-            let mate_moves = position.get_solutions();
-            let elapsed = time_start.elapsed();
-            println!("Elapsed time: {:?}", elapsed);
-            println!("Mate moves:\n{:}", mate_moves);
+            if std::env::args().len() > 1 {
+                cmd::cli::execute();
+            } else {
+                cmd::uci::Uci::new().execute();
+            }
         }
         Err(_) => panic!("Can't open logfile."),
     }

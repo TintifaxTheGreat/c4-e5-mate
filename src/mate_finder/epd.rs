@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
+use crate::mate_finder::fen::normalise;
 use cozy_chess::{Board, Move};
 
 /// One parsed EPD record.
@@ -93,8 +94,7 @@ fn parse_line_at(line: &str, line_no: usize) -> Result<EpdEntry, EpdError> {
         }
     }
     let rest = tokens.collect::<Vec<_>>().join(" ");
-    let fen = format!("{} 0 1", fen_parts.join(" "));
-    Board::from_str(&fen).map_err(|e| err(format!("invalid FEN: {}", e)))?;
+    let fen = normalise(&fen_parts.join(" ")).map_err(|e| err(e.reason))?;
 
     let mut mate_in: Option<i32> = None;
     let mut pv: Vec<String> = Vec::new();
@@ -228,6 +228,35 @@ mod tests {
     fn rejects_garbage_board() {
         let line = "zzzzzzzz/8/8/8/8/8/4K2 w - - bm #1;";
         assert!(parse_line(line).is_err());
+    }
+
+    #[test]
+    fn four_field_fen_normalises_to_six_field() {
+        let line = "8/4k3/8/6K1/3Q4/8/8/8 w - - bm #4; PV: d4d5 e7f8 d5d7 f8g8 g5f6 g8f8 d7f7;";
+        let entry = parse_line(line).expect("line should parse");
+        assert_eq!(entry.fen, "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1");
+        assert_eq!(entry.mate_in, Some(4));
+        assert_eq!(
+            entry.pv,
+            vec![
+                "d4d5".to_string(),
+                "e7f8".to_string(),
+                "d5d7".to_string(),
+                "f8g8".to_string(),
+                "g5f6".to_string(),
+                "g8f8".to_string(),
+                "d7f7".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn four_field_boundary_does_not_swallow_opcodes() {
+        let line = "8/4k3/8/6K1/3Q4/8/8/8 w - - bm #4; PV: d4d5;";
+        let entry = parse_line(line).expect("line should parse");
+        assert_eq!(entry.fen, "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1");
+        assert_eq!(entry.mate_in, Some(4));
+        assert_eq!(entry.pv, vec!["d4d5".to_string()]);
     }
 
     #[test]

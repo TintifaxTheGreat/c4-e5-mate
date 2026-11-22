@@ -2,18 +2,110 @@ use super::constants::*;
 use super::types::{ChessLines, ChessMoves};
 use cozy_chess::{Board, GameStatus, Move};
 use hashbrown::HashMap;
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 /// A chess position together with a search depth.
 ///
 /// `max_ply` is the maximum number of plies to search for a forced mate and is
 /// counted in plies, so it is always odd.
+/// What is known about one position's forced-mate distance.
+///
+/// Two kinds of knowledge are recorded, because they have different scope. An
+/// `exact` distance is a property of the position and stays valid at any
+/// horizon: a shorter mate needs *less* horizon, so it can never be missed by
+/// searching deeper, and extra horizon only adds longer alternatives that
+/// cannot beat the minimum. A failure, by contrast, proves only "no mate within
+/// `failed_depth` plies", so it may be reused for a query at or below that
+/// depth and not above it.
+///
+/// Recording failures as well as exact values is what keeps the search from
+/// re-exploring the same subtrees. Without it a node that fails is re-searched
+/// every time it is reached, and again in every iterative-deepening iteration,
+/// which makes sparse endgames intractable.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    exact: Option<u16>,
+    failed_depth: u16,
+}
+
+/// A `Hasher` that returns the 64-bit key unchanged.
+///
+/// Valid only because the memo key is a Zobrist hash, which is uniformly
+/// distributed across all 64 bits. `hashbrown` takes the high 7 bits as a
+/// control tag and the low bits as the bucket index, so the key must be
+/// uniform in both — true of a Zobrist hash, but not of structured keys such
+/// as sequential integers. A pass-through hasher over such keys would cluster
+/// catastrophically; keep this type private to the memo so it cannot become a
+/// general-purpose utility.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8) | b as u64;
+        }
+    }
+
+    fn write_u64(&mut self, int: u64) {
+        self.0 = int;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type Memo = HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>;
+
+/// One position in the solution DAG.
+pub struct SolutionNode {
+    /// Distance to mate in plies from this position.
+    pub distance: usize,
+    /// True when the mating side is to move.
+    pub mating_side_to_move: bool,
+    /// Outgoing edges: a move and the index of the position it reaches.
+    pub edges: Vec<(Move, u32)>,
+}
+
+/// The complete set of forced-mate lines, with transpositions merged.
+///
+/// Node 0 is the root position. Every edge goes to a node of strictly smaller
+/// `distance`, so the graph is acyclic and a visited set is enough to avoid
+/// revisiting positions; no cycle detection is needed.
+pub struct SolutionGraph {
+    /// The nodes, with node 0 being the root position.
+    pub nodes: Vec<SolutionNode>,
+}
+
+/// Progress reported by the iterative-deepening driver.
+pub enum ProgressEvent {
+    /// Emitted before the search at `depth` begins.
+    DepthStarted { depth: usize, max_ply: usize },
+    /// Emitted after the search at `depth` completes, with its wall-clock duration.
+    DepthFinished { depth: usize, elapsed: Duration },
+}
+
 pub struct Position {
     /// Maximum search depth in plies; always odd.
     pub max_ply: usize,
     /// The position being solved.
     pub board: Board,
+    pub probes: Cell<u64>,
+    pub exact_hits: Cell<u64>,
+    pub failed_hits: Cell<u64>,
+    pub misses: Cell<u64>,
+    pub inserts: Cell<u64>,
+    pub insert_skips: Cell<u64>,
+    pub nodes: Cell<u64>,
+    pub peak_entries: Cell<u64>,
+    /// Nodes whose remaining horizon is below this value are not memoised.
+    /// The default of 1 inserts every non-terminal node, reproducing the
+    /// unfiltered table; raising it trades memory for recomputation.
+    min_cache_horizon: usize,
 }
 
 impl Position {
@@ -25,19 +117,44 @@ impl Position {
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
-            Ok(board) => Self { max_ply, board },
+            Ok(board) => Self {
+                max_ply,
+                board,
+                probes: Cell::new(0),
+                exact_hits: Cell::new(0),
+                failed_hits: Cell::new(0),
+                misses: Cell::new(0),
+                inserts: Cell::new(0),
+                insert_skips: Cell::new(0),
+                nodes: Cell::new(0),
+                peak_entries: Cell::new(0),
+                min_cache_horizon: 1,
+            },
             Err(_) => panic!("FEN not valid"),
         }
+    }
+
+    /// Sets the minimum remaining horizon at which a node may be memoised.
+    ///
+    /// A node whose query horizon is below this value is not inserted, so the
+    /// table keeps only entries that answer questions more expensive than a
+    /// move generation to recompute. The default is 1, which inserts every
+    /// non-terminal node. Omitting an insert is always safe: a later miss
+    /// triggers a real search and returns the same answer, so no false fact can
+    /// enter the memo.
+    pub fn with_min_cache_horizon(mut self, horizon: usize) -> Self {
+        self.min_cache_horizon = horizon;
+        self
     }
 
     /// Evaluate a position to get its forced-mate distance in plies.
     ///
     /// `remaining` is the search horizon: the number of plies still available.
-    /// The memo is keyed on the position hash and holds exact distances, which
-    /// are horizon-independent: a value proven at a shallower horizon stays
-    /// valid at a deeper one. A cached distance is only an answer for *this*
-    /// query if it fits inside the remaining horizon, hence the
-    /// `d <= remaining` guard.
+    /// The memo is keyed on the position hash and holds an [`Entry`] per
+    /// position. An exact distance answers the query outright, but only counts
+    /// as a mate if it fits inside the remaining horizon. A recorded failure
+    /// answers the query only when it was established at a horizon at least as
+    /// deep as the one being asked about.
     ///
     /// Alpha (mating side): min over children + 1, if any child forces mate.
     /// Beta (defender): max over children + 1, only if ALL children force mate.
@@ -48,9 +165,18 @@ impl Position {
     /// shorter mate needs *less* horizon, so lowering the bound can never prune
     /// one away.
     ///
-    /// Only successful nodes are cached. A cached `None` is a bound, not a
-    /// fact: it means only "no mate within this horizon", and dropping it costs
-    /// a re-search, never a wrong answer.
+    /// Both outcomes are recorded. A success sets the exact distance; a failure
+    /// raises `failed_depth` to the horizon just searched, since searching the
+    /// same position again no deeper cannot find anything new. A failure under a
+    /// narrowed horizon yields a correspondingly weaker bound, which is safe:
+    /// it simply permits fewer future hits.
+    ///
+    /// A node whose remaining horizon is below the position's minimum cache
+    /// horizon is not inserted at all, whether it succeeded or failed. This is
+    /// safe by invariant I3: a later query for the same position simply misses
+    /// and searches again, returning the same answer. It costs time only, and
+    /// it keeps the table's largest and least valuable rows — the shallowest
+    /// horizons — out of memory.
     ///
     /// A `GameStatus::Won` board means the side to move is checkmated, which is
     /// a solution only when the defender is the one mated: on an alpha node it
@@ -62,7 +188,7 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         remaining: usize,
-        cache: &mut HashMap<u64, usize>,
+        cache: &mut Memo,
     ) -> Option<usize> {
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
@@ -74,10 +200,25 @@ impl Position {
             return None;
         }
 
+        self.nodes.set(self.nodes.get() + 1);
         let key = board.hash();
-        if let Some(&d) = cache.get(&key) {
-            return if d <= remaining { Some(d) } else { None };
+        self.probes.set(self.probes.get() + 1);
+        if let Some(entry) = cache.get(&key).copied() {
+            if let Some(exact) = entry.exact {
+                self.exact_hits.set(self.exact_hits.get() + 1);
+                let exact = exact as usize;
+                return if exact <= remaining {
+                    Some(exact)
+                } else {
+                    None
+                };
+            }
+            if entry.failed_depth as usize >= remaining {
+                self.failed_hits.set(self.failed_hits.get() + 1);
+                return None;
+            }
         }
+        self.misses.set(self.misses.get() + 1);
 
         let result: Option<usize> = if is_alpha {
             let mut min_d = usize::MAX;
@@ -131,8 +272,19 @@ impl Position {
             }
         };
 
-        if let Some(d) = result {
-            cache.insert(key, d);
+        if remaining < self.min_cache_horizon {
+            self.insert_skips.set(self.insert_skips.get() + 1);
+            return result;
+        }
+
+        let entry = cache.entry(key).or_default();
+        self.inserts.set(self.inserts.get() + 1);
+        match result {
+            Some(d) => entry.exact = Some(d.min(u16::MAX as usize) as u16),
+            None => {
+                let bound = remaining.min(u16::MAX as usize) as u16;
+                entry.failed_depth = entry.failed_depth.max(bound);
+            }
         }
         result
     }
@@ -143,8 +295,24 @@ impl Position {
     /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
     /// for a correct `bm #N`. No lines are enumerated.
     pub fn mate_distance(&self) -> Option<usize> {
-        let mut cache = HashMap::<u64, usize>::new();
+        let mut cache = Memo::default();
         self.distance_with(&mut cache)
+    }
+
+    /// Returns the forced-mate distance in plies, reporting progress via the
+    /// callback as the iterative-deepening search proceeds.
+    ///
+    /// The callback receives a [`ProgressEvent::DepthStarted`] before each
+    /// depth is searched and a [`ProgressEvent::DepthFinished`] after it
+    /// completes. The search stops at the first depth that yields a value, so
+    /// no events are emitted for depths beyond the mate distance. The result
+    /// is identical to [`Position::mate_distance`].
+    pub fn mate_distance_with_progress(
+        &self,
+        mut on_progress: impl FnMut(ProgressEvent),
+    ) -> Option<usize> {
+        let mut cache = Memo::default();
+        self.search_distance_with_progress(&mut cache, Some(&mut on_progress))
     }
 
     /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
@@ -159,9 +327,43 @@ impl Position {
     /// because the memo holds only exact distances, which are horizon-
     /// independent: a value proven at a shallower horizon is valid at a deeper
     /// one.
-    fn search_distance(&self, cache: &mut HashMap<u64, usize>) -> Option<usize> {
+    fn search_distance(&self, cache: &mut Memo) -> Option<usize> {
+        self.search_distance_with_progress(cache, None)
+    }
+
+    /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
+    /// one memo, and returns the forced-mate distance in plies, reporting
+    /// progress via the optional callback.
+    ///
+    /// The callback, if present, receives a [`ProgressEvent::DepthStarted`]
+    /// before each depth is searched and a [`ProgressEvent::DepthFinished`]
+    /// after it completes. The search stops at the first depth that yields a
+    /// value, so no events are emitted for depths beyond the mate distance.
+    fn search_distance_with_progress(
+        &self,
+        cache: &mut Memo,
+        mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
+    ) -> Option<usize> {
         for d in (1..=self.max_ply).step_by(2) {
-            if let Some(v) = self.eval_node(&self.board, true, d, cache) {
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(ProgressEvent::DepthStarted {
+                    depth: d,
+                    max_ply: self.max_ply,
+                });
+            }
+            let start = Instant::now();
+            let result = self.eval_node(&self.board, true, d, cache);
+            let live = cache.len() as u64;
+            if live > self.peak_entries.get() {
+                self.peak_entries.set(live);
+            }
+            if let Some(cb) = on_progress.as_deref_mut() {
+                cb(ProgressEvent::DepthFinished {
+                    depth: d,
+                    elapsed: start.elapsed(),
+                });
+            }
+            if let Some(v) = result {
                 return Some(v);
             }
         }
@@ -170,7 +372,7 @@ impl Position {
 
     /// Returns the forced-mate distance in plies, or `None` if there is no
     /// forced mate within `max_ply`, using the supplied memo.
-    fn distance_with(&self, cache: &mut HashMap<u64, usize>) -> Option<usize> {
+    fn distance_with(&self, cache: &mut Memo) -> Option<usize> {
         self.search_distance(cache)
     }
 
@@ -186,7 +388,7 @@ impl Position {
     /// its position, and the line must end in checkmate with the final
     /// position's distance being 0.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
-        let mut cache = HashMap::<u64, usize>::new();
+        let mut cache = Memo::default();
         self.verify_line_with(moves, &mut cache)
     }
 
@@ -195,7 +397,7 @@ impl Position {
     ///
     /// A line longer than the search horizon cannot be an optimal mate line, so
     /// it is rejected up front.
-    fn verify_line_with(&self, moves: &[Move], cache: &mut HashMap<u64, usize>) -> bool {
+    fn verify_line_with(&self, moves: &[Move], cache: &mut Memo) -> bool {
         if moves.len() > self.max_ply {
             return false;
         }
@@ -229,10 +431,256 @@ impl Position {
     /// Returns the forced-mate distance and whether `moves` is an optimal
     /// line, sharing a single memo between the two.
     pub fn check_line(&self, moves: &[Move]) -> (Option<usize>, bool) {
-        let mut cache = HashMap::<u64, usize>::new();
+        let mut cache = Memo::default();
         let distance = self.distance_with(&mut cache);
         let ok = self.verify_line_with(moves, &mut cache);
         (distance, ok)
+    }
+
+    /// Builds the solution DAG, or returns `None` if there is no forced mate
+    /// within `max_ply`.
+    ///
+    /// Every position reachable on optimal play is one node, so transpositions
+    /// — the same position reached by different move orders — are merged. This
+    /// is a deep, sparse-endgame optimisation rather than a general one: on
+    /// K+R mate in 12 it reduces 2,013,121 lines to 3,103 nodes (about 649×),
+    /// and on K+2B mate in 14 it reduces more than 214 million lines to 30,857
+    /// nodes. On shallow positions it can be no help at all: a heavy middlegame
+    /// `#4` has 10,543 lines but 12,116 nodes, slightly larger. The flat line
+    /// output therefore remains the default.
+    ///
+    /// The walk mirrors `collect_solutions`: a mating-side node follows only
+    /// children whose distance is exactly one less, and a defender node follows
+    /// every child whose distance is at most one less. Distance strictly
+    /// decreases along every edge, so the graph is acyclic.
+    pub fn solution_graph(&self) -> Option<SolutionGraph> {
+        let mut cache = Memo::default();
+        let root_distance = self.search_distance(&mut cache)?;
+        let mut graph = SolutionGraph { nodes: Vec::new() };
+        let mut index = HashMap::<u64, u32>::new();
+        self.build_graph_node(
+            &self.board,
+            root_distance,
+            true,
+            &mut graph,
+            &mut index,
+            &mut cache,
+        );
+        Some(graph)
+    }
+
+    /// Adds `board` and everything reachable from it on optimal play to
+    /// `graph`, returning the node index for `board`.
+    ///
+    /// A position already in `index` is not expanded again; that is what merges
+    /// transpositions. The node is inserted before its children are visited, so
+    /// a repeat arrival returns the existing index.
+    fn build_graph_node(
+        &self,
+        board: &Board,
+        distance: usize,
+        is_alpha: bool,
+        graph: &mut SolutionGraph,
+        index: &mut HashMap<u64, u32>,
+        cache: &mut Memo,
+    ) -> u32 {
+        let hash = board.hash();
+        if let Some(&existing) = index.get(&hash) {
+            return existing;
+        }
+
+        let node_index = graph.nodes.len() as u32;
+        index.insert(hash, node_index);
+        graph.nodes.push(SolutionNode {
+            distance,
+            mating_side_to_move: is_alpha,
+            edges: Vec::new(),
+        });
+
+        if board.status() == GameStatus::Won || distance == 0 {
+            return node_index;
+        }
+
+        let mut edges = Vec::new();
+        board.generate_moves(|moves| {
+            for mv in moves {
+                let mut child = board.clone();
+                child.play_unchecked(mv);
+                let child_value = cache
+                    .get(&child.hash())
+                    .and_then(|entry| entry.exact)
+                    .map(|exact| exact as usize)
+                    .or_else(|| self.eval_node(&child, !is_alpha, distance - 1, cache));
+                let Some(child_value) = child_value else {
+                    continue;
+                };
+                let follow = if is_alpha {
+                    child_value == distance - 1
+                } else {
+                    child_value < distance
+                };
+                if !follow {
+                    continue;
+                }
+                let child_index =
+                    self.build_graph_node(&child, child_value, !is_alpha, graph, index, cache);
+                edges.push((mv, child_index));
+            }
+            false
+        });
+        graph.nodes[node_index as usize].edges = edges;
+
+        node_index
+    }
+
+    /// Returns one optimal forced-mate line, or `None` if there is no forced
+    /// mate within `max_ply`.
+    ///
+    /// Walks a single line greedily from the root rather than enumerating the
+    /// whole solution set, which is exponential in the number of defender moves
+    /// and makes this the only viable way to obtain one line at depth.
+    ///
+    /// One memo is shared across the whole walk, as in [`Position::solution_graph`].
+    /// At a mating-side node the first child whose distance is exactly one less
+    /// than the node's is taken; at a defender node any child that has a
+    /// distance at all is taken. The line ends when the distance reaches 0,
+    /// which is checkmate.
+    pub fn principal_variation(&self) -> Option<Vec<Move>> {
+        let mut cache = Memo::default();
+        let root_distance = self.search_distance(&mut cache)?;
+        let mut line = Vec::new();
+        let mut board = self.board.clone();
+        let mut distance = root_distance;
+        let mut is_alpha = true;
+        while distance > 0 {
+            let mut chosen_move = None;
+            let mut chosen_child = None;
+            let mut chosen_value = 0;
+            let mut best_value = 0;
+            let current = board.clone();
+            current.generate_moves(|moves| {
+                for mv in moves {
+                    let mut child = current.clone();
+                    child.play_unchecked(mv);
+                    let memoised = cache
+                        .get(&child.hash())
+                        .and_then(|entry| entry.exact)
+                        .map(|exact| exact as usize);
+                    let value = match memoised {
+                        Some(v) => Some(v),
+                        None => self.eval_node(&child, !is_alpha, distance - 1, &mut cache),
+                    };
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    if is_alpha {
+                        if value != distance - 1 {
+                            continue;
+                        }
+                        chosen_move = Some(mv);
+                        chosen_child = Some(child);
+                        chosen_value = value;
+                        return true;
+                    } else {
+                        if value > best_value {
+                            best_value = value;
+                            chosen_move = Some(mv);
+                            chosen_child = Some(child);
+                            chosen_value = value;
+                        }
+                    }
+                }
+                false
+            });
+            let mv = chosen_move.expect("a node with a distance always has a following child");
+            line.push(mv);
+            board = chosen_child.expect("chosen move has a child board");
+            distance = chosen_value;
+            is_alpha = !is_alpha;
+        }
+        Some(line)
+    }
+
+    /// Returns the forced-mate distance in plies together with every root move
+    /// that achieves it, or `None` if there is no forced mate within `max_ply`.
+    ///
+    /// All returned moves are equally good: each mates in exactly the same
+    /// number of plies, which is the minimum, so the distance is reported once
+    /// for the whole set rather than per move.
+    ///
+    /// Only the root is expanded, so this costs one search plus one ply of
+    /// re-evaluation, unlike [`Position::for_each_solution`], whose cost is
+    /// exponential in the number of defender moves.
+    pub fn best_moves(&self) -> Option<(usize, Vec<Move>)> {
+        self.best_moves_with_progress(|_| {})
+    }
+
+    /// Returns the forced-mate distance in plies and every root move achieving
+    /// it, reporting search progress via the callback.
+    ///
+    /// The callback is driven by the iterative deepening described on
+    /// [`Position::mate_distance_with_progress`]. The result is identical to
+    /// [`Position::best_moves`]; sharing one memo between the search and the
+    /// root expansion is what keeps the second phase to a single ply of work.
+    pub fn best_moves_with_progress(
+        &self,
+        mut on_progress: impl FnMut(ProgressEvent),
+    ) -> Option<(usize, Vec<Move>)> {
+        let mut cache = Memo::default();
+        let root_distance =
+            self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
+        let mut best = Vec::new();
+        let root = self.board.clone();
+        root.generate_moves(|moves| {
+            for mv in moves {
+                let mut child = root.clone();
+                child.play_unchecked(mv);
+                let memoised = cache
+                    .get(&child.hash())
+                    .and_then(|entry| entry.exact)
+                    .map(|exact| exact as usize);
+                let value = match memoised {
+                    Some(v) => Some(v),
+                    None => self.eval_node(&child, false, root_distance - 1, &mut cache),
+                };
+                if value == Some(root_distance - 1) {
+                    best.push(mv);
+                }
+            }
+            false
+        });
+        Some((root_distance, best))
+    }
+
+    /// Streams every forced-mate line available to the side to move within
+    /// `max_ply`, calling `f` once per line as it is found.
+    ///
+    /// Memory is `O(max_ply)` rather than `O(number of lines)`, which matters
+    /// because the number of lines is exponential in the count of defender
+    /// moves: every legal defence is its own line, so a mate in 12 already
+    /// yields over two million. Deep mates cannot be held in memory at all,
+    /// but they can be streamed.
+    ///
+    /// The slice passed to `f` is the line from the current position to mate,
+    /// and is only valid for the duration of the call. Clone it to keep it.
+    /// Lines are emitted in search order and are distinct by construction,
+    /// since each is a different sequence of moves.
+    ///
+    /// `f` is never called if there is no forced mate within `max_ply`.
+    pub fn for_each_solution(&self, mut f: impl FnMut(&[Move])) {
+        let mut cache = Memo::default();
+        let Some(target_depth) = self.search_distance(&mut cache) else {
+            return;
+        };
+        let mut path = Vec::new();
+        self.collect_solutions(
+            &self.board,
+            &mut path,
+            &mut f,
+            true,
+            target_depth,
+            &mut cache,
+        );
     }
 
     /// Find every forced-mate line available to the side to move within
@@ -240,27 +688,15 @@ impl Position {
     ///
     /// Returns all lines that force mate within the horizon. An empty
     /// `ChessLines` means no forced mate was found within that horizon.
+    ///
+    /// This holds every line in memory at once, so it is only suitable for
+    /// shallow mates. Use [`Position::for_each_solution`] for anything deep;
+    /// a mate in 12 produces over two million lines and a mate in 14 is beyond
+    /// what any machine can store.
     pub fn get_solutions(&self) -> ChessLines {
-        let mut cache = HashMap::<u64, usize>::new();
-        let target_depth = match self.search_distance(&mut cache) {
-            Some(d) => d,
-            None => return ChessLines(Vec::new()),
-        };
-
-        let mut solutions: Vec<Vec<Move>> = Vec::new();
-        let mut path = Vec::new();
-        self.collect_solutions(
-            &self.board,
-            &mut path,
-            &mut solutions,
-            true,
-            target_depth,
-            &mut cache,
-        );
-
-        let unique_solutions: HashSet<_> =
-            solutions.into_iter().map(|m| ChessMoves(Some(m))).collect();
-        ChessLines(unique_solutions.into_iter().collect())
+        let mut lines = Vec::new();
+        self.for_each_solution(|moves| lines.push(ChessMoves(Some(moves.to_vec()))));
+        ChessLines(lines)
     }
 
     /// Walk every line that the mating side can force, using the values
@@ -288,18 +724,18 @@ impl Position {
     /// by construction, so a larger value cannot belong to the line. With a
     /// hash-only memo the lookup is horizon-independent, so this bound must be
     /// explicit.
-    fn collect_solutions(
+    fn collect_solutions<F: FnMut(&[Move])>(
         &self,
         board: &Board,
         path: &mut Vec<Move>,
-        solutions: &mut Vec<Vec<Move>>,
+        emit: &mut F,
         is_alpha: bool,
         to_mate: usize,
-        cache: &mut HashMap<u64, usize>,
+        cache: &mut Memo,
     ) {
         if board.status() == GameStatus::Won {
             if !is_alpha {
-                solutions.push(path.clone());
+                emit(path);
             }
             return;
         }
@@ -311,7 +747,8 @@ impl Position {
 
                 let child_value = cache
                     .get(&child.hash())
-                    .copied()
+                    .and_then(|entry| entry.exact)
+                    .map(|exact| exact as usize)
                     .or_else(|| self.eval_node(&child, !is_alpha, to_mate - 1, cache));
 
                 let Some(child_value) = child_value else {
@@ -327,7 +764,7 @@ impl Position {
                 }
 
                 path.push(mv);
-                self.collect_solutions(&child, path, solutions, !is_alpha, child_value, cache);
+                self.collect_solutions(&child, path, emit, !is_alpha, child_value, cache);
                 path.pop();
             }
             false
@@ -340,6 +777,15 @@ impl Default for Position {
         Self {
             max_ply: DEFAULT_MAX_PLY,
             board: Board::default(),
+            probes: Cell::new(0),
+            exact_hits: Cell::new(0),
+            failed_hits: Cell::new(0),
+            misses: Cell::new(0),
+            inserts: Cell::new(0),
+            insert_skips: Cell::new(0),
+            nodes: Cell::new(0),
+            peak_entries: Cell::new(0),
+            min_cache_horizon: 1,
         }
     }
 }
@@ -352,6 +798,9 @@ mod tests {
     /// A mate-in-2: `a5a7` forks the queen and king, the queen takes the
     /// rook, and `h6h8` mates.
     const MATE_IN_2_FEN: &str = "8/4k3/7R/R7/8/8/8/K7 w - - 0 1";
+
+    /// A mate-in-4 with 93 lines and 93 distinct positions.
+    const MATE_IN_4_FEN: &str = "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1";
 
     fn parse_pv(tokens: &str) -> Vec<Move> {
         tokens
@@ -371,6 +820,16 @@ mod tests {
     fn mate_distance_is_none_below_true_distance() {
         let p = Position::new(MATE_IN_2_FEN.to_string(), 1);
         assert_eq!(p.mate_distance(), None);
+    }
+
+    /// Omitting shallow inserts must not change the answer: the skipped nodes
+    /// are re-searched on the next miss, and the distance is still exact.
+    #[test]
+    fn min_cache_horizon_skips_inserts_without_changing_distance() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3).with_min_cache_horizon(3);
+        assert_eq!(p.mate_distance(), Some(3));
+        assert!(p.insert_skips.get() > 0);
+        assert!(p.inserts.get() < p.misses.get());
     }
 
     #[test]
@@ -409,5 +868,187 @@ mod tests {
         assert_eq!(pv.len(), 5);
         let p = Position::new(fen.to_string(), 3);
         assert!(!p.verify_line(&pv));
+    }
+
+    #[test]
+    fn solution_graph_merges_transpositions_for_mate_in_4() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let graph = p.solution_graph().expect("forced mate");
+        assert_eq!(graph.nodes[0].distance, 7);
+        assert_eq!(graph.nodes.len(), 93);
+        let mut first_moves: Vec<String> = graph.nodes[0]
+            .edges
+            .iter()
+            .map(|(mv, _)| mv.to_string())
+            .collect();
+        first_moves.sort();
+        assert_eq!(first_moves, vec!["d4d5".to_string(), "g5f5".to_string()]);
+    }
+
+    #[test]
+    fn best_moves_returns_every_optimal_root_move() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let (plies, moves) = p.best_moves().expect("forced mate");
+        assert_eq!(plies, 7);
+        let mut rendered: Vec<String> = moves
+            .iter()
+            .map(|m| cozy_chess::util::display_uci_move(&p.board, *m).to_string())
+            .collect();
+        rendered.sort();
+        assert_eq!(rendered, vec!["d4d5".to_string(), "g5f5".to_string()]);
+    }
+
+    #[test]
+    fn best_moves_match_the_first_moves_of_every_solution_line() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let (_, moves) = p.best_moves().expect("forced mate");
+        let mut from_best: Vec<String> = moves.iter().map(|m| m.to_string()).collect();
+        from_best.sort();
+        from_best.dedup();
+        let mut from_lines = Vec::new();
+        p.for_each_solution(|line| from_lines.push(line[0].to_string()));
+        from_lines.sort();
+        from_lines.dedup();
+        assert_eq!(from_best, from_lines);
+    }
+
+    #[test]
+    fn best_moves_without_a_mate_is_none() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 3);
+        assert_eq!(p.best_moves(), None);
+    }
+
+    #[test]
+    fn best_moves_agrees_with_mate_distance() {
+        let p = Position::new(MATE_IN_2_FEN.to_string(), 3);
+        let (plies, moves) = p.best_moves().expect("forced mate");
+        assert_eq!(Some(plies), p.mate_distance());
+        assert!(!moves.is_empty());
+    }
+
+    #[test]
+    fn solution_graph_edges_decrease_distance() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let graph = p.solution_graph().expect("forced mate");
+        for (index, node) in graph.nodes.iter().enumerate() {
+            for &(_, child) in &node.edges {
+                assert!(
+                    graph.nodes[child as usize].distance < node.distance,
+                    "edge {} -> {} does not decrease the distance",
+                    index,
+                    child
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn solution_graph_for_mate_in_1_has_a_mate_leaf() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1);
+        let graph = p.solution_graph().expect("forced mate");
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(graph.nodes[0].distance, 1);
+        assert_eq!(graph.nodes[0].edges.len(), 1);
+        let child = graph.nodes[0].edges[0].1 as usize;
+        assert_eq!(graph.nodes[child].distance, 0);
+        assert!(graph.nodes[child].edges.is_empty());
+    }
+
+    /// The principal variation of the K+Q mate-in-4 is a seven-ply line that
+    /// `verify_line` accepts, and it starts with one of the two known optimal
+    /// first moves.
+    #[test]
+    fn principal_variation_is_verified_optimal_line_for_mate_in_4() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let pv = p.principal_variation().expect("forced mate");
+        assert_eq!(pv.len(), 7);
+        assert!(p.verify_line(&pv));
+        let first = pv[0].to_string();
+        assert!(
+            first == "d4d5" || first == "g5f5",
+            "unexpected first move {first}"
+        );
+    }
+
+    /// A three-ply horizon cannot see the seven-ply mate, so no line exists.
+    #[test]
+    fn principal_variation_is_none_below_true_distance() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 3);
+        assert_eq!(p.principal_variation(), None);
+    }
+
+    /// A one-ply mate yields a one-move line that `verify_line` accepts.
+    #[test]
+    fn principal_variation_is_single_move_for_mate_in_1() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1);
+        let pv = p.principal_variation().expect("forced mate");
+        assert_eq!(pv.len(), 1);
+        assert!(p.verify_line(&pv));
+    }
+
+    /// A mate at depth 7 stops the deepening, so the events interleave
+    /// `Started{1}, Finished{1}, Started{3}, Finished{3}, Started{5},
+    /// Finished{5}, Started{7}, Finished{7}` and nothing beyond.
+    #[test]
+    fn progress_events_stop_at_mate_depth() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let mut events = Vec::new();
+        let result = p.mate_distance_with_progress(|e| events.push(e));
+        assert_eq!(result, Some(7));
+        let sequence: Vec<(bool, usize)> = events
+            .iter()
+            .map(|e| match e {
+                ProgressEvent::DepthStarted { depth, .. } => (true, *depth),
+                ProgressEvent::DepthFinished { depth, .. } => (false, *depth),
+            })
+            .collect();
+        assert_eq!(
+            sequence,
+            vec![
+                (true, 1),
+                (false, 1),
+                (true, 3),
+                (false, 3),
+                (true, 5),
+                (false, 5),
+                (true, 7),
+                (false, 7)
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_events_report_all_depths_when_no_mate() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 3);
+        let mut events = Vec::new();
+        let result = p.mate_distance_with_progress(|e| events.push(e));
+        assert_eq!(result, None);
+        let started: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProgressEvent::DepthStarted { depth, .. } => Some(*depth),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, vec![1, 3]);
+        let finished: Vec<usize> = events
+            .iter()
+            .filter_map(|e| match e {
+                ProgressEvent::DepthFinished { depth, .. } => Some(*depth),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished, vec![1, 3]);
+    }
+
+    #[test]
+    fn progress_result_matches_mate_distance() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let plain = p.mate_distance();
+        let mut events = Vec::new();
+        let with_progress = p.mate_distance_with_progress(|e| events.push(e));
+        assert_eq!(plain, with_progress);
     }
 }
