@@ -94,7 +94,7 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                     return Err("--fen and --epd are mutually exclusive".to_string());
                 }
                 let raw = resolve_value(&value, true)?;
-                fen = Some(normalise(&raw).map_err(|e| format!("invalid FEN: {}", e.reason))?);
+                fen = Some(normalise(&raw).map_err(|e| e.reason)?);
             }
             "--max-ply" => {
                 let value = args
@@ -556,5 +556,15 @@ mod tests {
     fn resolve_at_missing_errors() {
         let err = resolve_value("@/nonexistent/c4_e5_mate_test_missing.txt", true).unwrap_err();
         assert!(err.starts_with("cannot read "));
+    }
+
+    #[test]
+    fn normalise_reached_for_two_field_fen() {
+        let two_field = "6r1/p3p1rk/1p1pPp1p/q3n2R/4P3/3BR2P/PPP2QP1/7K w";
+        let result = normalise(two_field).expect("two-field FEN should normalise");
+        assert_eq!(
+            result,
+            "6r1/p3p1rk/1p1pPp1p/q3n2R/4P3/3BR2P/PPP2QP1/7K w - - 0 1"
+        );
     }
 }

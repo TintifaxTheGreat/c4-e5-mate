@@ -87,13 +87,7 @@ impl Uci {
                     }
                     let fen = fields.join(" ");
                     match normalise(&fen) {
-                        Ok(normalised) => match Board::from_str(&normalised) {
-                            Ok(b) => self.board = b,
-                            Err(e) => {
-                                self.send_string(&format!("info string FEN not valid: {e}"));
-                                return;
-                            }
-                        },
+                        Ok(normalised) => self.board = Board::from_str(&normalised).unwrap(),
                         Err(e) => {
                             self.send_string(&format!("info string {e}"));
                             return;

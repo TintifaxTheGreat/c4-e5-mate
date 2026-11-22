@@ -231,6 +231,35 @@ mod tests {
     }
 
     #[test]
+    fn four_field_fen_normalises_to_six_field() {
+        let line = "8/4k3/8/6K1/3Q4/8/8/8 w - - bm #4; PV: d4d5 e7f8 d5d7 f8g8 g5f6 g8f8 d7f7;";
+        let entry = parse_line(line).expect("line should parse");
+        assert_eq!(entry.fen, "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1");
+        assert_eq!(entry.mate_in, Some(4));
+        assert_eq!(
+            entry.pv,
+            vec![
+                "d4d5".to_string(),
+                "e7f8".to_string(),
+                "d5d7".to_string(),
+                "f8g8".to_string(),
+                "g5f6".to_string(),
+                "g8f8".to_string(),
+                "d7f7".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn four_field_boundary_does_not_swallow_opcodes() {
+        let line = "8/4k3/8/6K1/3Q4/8/8/8 w - - bm #4; PV: d4d5;";
+        let entry = parse_line(line).expect("line should parse");
+        assert_eq!(entry.fen, "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1");
+        assert_eq!(entry.mate_in, Some(4));
+        assert_eq!(entry.pv, vec!["d4d5".to_string()]);
+    }
+
+    #[test]
     fn resolves_castling_pv() {
         let fen = "8/8/8/8/8/8/4QRb1/R3K2k w Q - 0 1";
         let pv = vec!["e2e4".to_string(), "g2e4".to_string(), "e1c1".to_string()];
