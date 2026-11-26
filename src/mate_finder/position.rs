@@ -10,10 +10,6 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-/// A chess position together with a search depth.
-///
-/// `max_ply` is the maximum number of plies to search for a forced mate and is
-/// counted in plies, so it is always odd.
 /// What is known about one position's forced-mate distance.
 ///
 /// Two kinds of knowledge are recorded, because they have different scope. An
@@ -29,7 +25,7 @@ use std::time::{Duration, Instant};
 /// every time it is reached, and again in every iterative-deepening iteration,
 /// which makes sparse endgames intractable.
 #[derive(Clone, Copy, Default)]
-struct Entry {
+pub(crate) struct Entry {
     exact: Option<u16>,
     failed_depth: u16,
 }
@@ -44,7 +40,7 @@ struct Entry {
 /// catastrophically; keep this type private to the memo so it cannot become a
 /// general-purpose utility.
 #[derive(Default)]
-struct IdentityHasher(u64);
+pub(crate) struct IdentityHasher(u64);
 
 impl Hasher for IdentityHasher {
     fn write(&mut self, bytes: &[u8]) {
@@ -62,7 +58,7 @@ impl Hasher for IdentityHasher {
     }
 }
 
-type Memo = HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>;
+pub(crate) type Memo = HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>;
 
 /// One position in the solution DAG.
 pub struct SolutionNode {
@@ -92,25 +88,51 @@ pub enum ProgressEvent {
     DepthFinished { depth: usize, elapsed: Duration },
 }
 
+/// A snapshot of the search counters.
+///
+/// `Position` keeps the live counters in `Cell`s so `eval_node` can update them
+/// through `&self`; this read-only view is what callers see.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchStats {
+    /// Nodes entered, including the root.
+    pub nodes: u64,
+    /// Memo lookups attempted.
+    pub probes: u64,
+    /// Lookups answered by a stored exact distance.
+    pub exact_hits: u64,
+    /// Lookups answered by a stored failure bound.
+    pub failed_hits: u64,
+    /// Lookups that found nothing usable.
+    pub misses: u64,
+    /// Entries inserted into the memo.
+    pub inserts: u64,
+    /// Inserts skipped by the minimum cache horizon.
+    pub insert_skips: u64,
+    /// Largest number of live memo entries seen.
+    pub peak_entries: u64,
+}
+
+/// A chess position together with a search depth.
+///
+/// `max_ply` is the maximum number of plies to search for a forced mate and is
+/// counted in plies, so it is always odd.
 pub struct Position {
     /// Maximum search depth in plies; always odd.
     pub max_ply: usize,
     /// The position being solved.
     pub board: Board,
-    pub probes: Cell<u64>,
-    pub exact_hits: Cell<u64>,
-    pub failed_hits: Cell<u64>,
-    pub misses: Cell<u64>,
-    pub inserts: Cell<u64>,
-    pub insert_skips: Cell<u64>,
-    pub nodes: Cell<u64>,
-    pub peak_entries: Cell<u64>,
+    probes: Cell<u64>,
+    exact_hits: Cell<u64>,
+    failed_hits: Cell<u64>,
+    misses: Cell<u64>,
+    inserts: Cell<u64>,
+    insert_skips: Cell<u64>,
+    nodes: Cell<u64>,
+    peak_entries: Cell<u64>,
     /// Nodes whose remaining horizon is below this value are not memoised.
     /// The default of 1 inserts every non-terminal node, reproducing the
     /// unfiltered table; raising it trades memory for recomputation.
     min_cache_horizon: usize,
-    /// Whether the final mating ply generates only moves that can give check.
-    check_gen: bool,
 }
 
 impl Position {
@@ -122,21 +144,29 @@ impl Position {
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
-            Ok(board) => Self {
-                max_ply,
-                board,
-                probes: Cell::new(0),
-                exact_hits: Cell::new(0),
-                failed_hits: Cell::new(0),
-                misses: Cell::new(0),
-                inserts: Cell::new(0),
-                insert_skips: Cell::new(0),
-                nodes: Cell::new(0),
-                peak_entries: Cell::new(0),
-                min_cache_horizon: 1,
-                check_gen: true,
-            },
+            Ok(board) => Self::with_board(board, max_ply),
             Err(_) => panic!("FEN not valid"),
+        }
+    }
+
+    /// Builds a position around an already parsed board.
+    ///
+    /// This is the single initialiser list shared by [`Position::new`] and
+    /// `Default`, so a new field cannot be added to one and forgotten in the
+    /// other.
+    fn with_board(board: Board, max_ply: usize) -> Self {
+        Self {
+            max_ply,
+            board,
+            probes: Cell::new(0),
+            exact_hits: Cell::new(0),
+            failed_hits: Cell::new(0),
+            misses: Cell::new(0),
+            inserts: Cell::new(0),
+            insert_skips: Cell::new(0),
+            nodes: Cell::new(0),
+            peak_entries: Cell::new(0),
+            min_cache_horizon: 1,
         }
     }
 
@@ -153,16 +183,21 @@ impl Position {
         self
     }
 
-    /// Enables or disables check-only generation at the final mating ply.
+    /// Returns a snapshot of the search counters.
     ///
-    /// When enabled, an alpha node with one ply left generates only moves that
-    /// can give check, since checkmate requires the king to be in check and a
-    /// non-checking move can therefore never be the mating move. The generated
-    /// set is a superset of the genuine checking moves, so no mate is lost; the
-    /// answer is unchanged and only the work is reduced. Enabled by default.
-    pub fn with_check_gen(mut self, enabled: bool) -> Self {
-        self.check_gen = enabled;
-        self
+    /// The live counters are `Cell`s so `eval_node` can update them through
+    /// `&self`; this copies them into one plain value for reporting.
+    pub fn stats(&self) -> SearchStats {
+        SearchStats {
+            nodes: self.nodes.get(),
+            probes: self.probes.get(),
+            exact_hits: self.exact_hits.get(),
+            failed_hits: self.failed_hits.get(),
+            misses: self.misses.get(),
+            inserts: self.inserts.get(),
+            insert_skips: self.insert_skips.get(),
+            peak_entries: self.peak_entries.get(),
+        }
     }
 
     /// Evaluate a position to get its forced-mate distance in plies.
@@ -201,7 +236,7 @@ impl Position {
     /// is the mating side that has been mated, which loses the line rather than
     /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
     /// defender is not mated, so it is not a solution.
-    fn eval_node(
+    pub(crate) fn eval_node(
         &self,
         board: &Board,
         is_alpha: bool,
@@ -254,7 +289,7 @@ impl Position {
                     }
                 }
             };
-            if remaining == 1 && self.check_gen {
+            if remaining == 1 {
                 #[cfg(debug_assertions)]
                 validate_check_gen(board);
                 let masks = check_masks(board);
@@ -390,7 +425,7 @@ impl Position {
     /// because the memo holds only exact distances, which are horizon-
     /// independent: a value proven at a shallower horizon is valid at a deeper
     /// one.
-    fn search_distance(&self, cache: &mut Memo) -> Option<usize> {
+    pub(crate) fn search_distance(&self, cache: &mut Memo) -> Option<usize> {
         self.search_distance_with_progress(cache, None)
     }
 
@@ -837,20 +872,7 @@ impl Position {
 
 impl Default for Position {
     fn default() -> Self {
-        Self {
-            max_ply: DEFAULT_MAX_PLY,
-            board: Board::default(),
-            probes: Cell::new(0),
-            exact_hits: Cell::new(0),
-            failed_hits: Cell::new(0),
-            misses: Cell::new(0),
-            inserts: Cell::new(0),
-            insert_skips: Cell::new(0),
-            nodes: Cell::new(0),
-            peak_entries: Cell::new(0),
-            min_cache_horizon: 1,
-            check_gen: true,
-        }
+        Self::with_board(Board::default(), DEFAULT_MAX_PLY)
     }
 }
 

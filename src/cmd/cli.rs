@@ -43,7 +43,6 @@ struct FenOptions {
     no_progress: bool,
     stats: bool,
     min_cache_horizon: usize,
-    no_check_gen: bool,
 }
 
 struct EpdOptions {
@@ -55,7 +54,7 @@ struct EpdOptions {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--no-check-gen]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N]"
     );
     eprintln!("       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]");
     std::process::exit(2);
@@ -83,7 +82,6 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut no_progress = false;
     let mut stats = false;
     let mut min_cache_horizon: Option<usize> = None;
-    let mut no_check_gen = false;
     let mut epd_file: Option<String> = None;
     let mut max_mate: Option<i32> = None;
     let mut limit: Option<usize> = None;
@@ -166,12 +164,6 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                         .map_err(|_| format!("invalid --min-cache-horizon: {}", value))?,
                 );
             }
-            "--no-check-gen" => {
-                if epd_file.is_some() {
-                    return Err("--no-check-gen belongs to --fen mode, not --epd mode".to_string());
-                }
-                no_check_gen = true;
-            }
             "--epd" => {
                 let value = args
                     .next()
@@ -229,7 +221,6 @@ fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 no_progress,
                 stats,
                 min_cache_horizon: min_cache_horizon.unwrap_or(1),
-                no_check_gen,
             };
             run_fen_mode(&opts);
         })),
@@ -283,16 +274,17 @@ fn progress_for(opts: &FenOptions) -> Progress {
 }
 
 fn print_stats(position: &Position) {
+    let stats = position.stats();
     eprintln!(
         "stats: nodes={} probes={} exact_hits={} failed_hits={} misses={} inserts={} insert_skips={} peak_entries={}",
-        position.nodes.get(),
-        position.probes.get(),
-        position.exact_hits.get(),
-        position.failed_hits.get(),
-        position.misses.get(),
-        position.inserts.get(),
-        position.insert_skips.get(),
-        position.peak_entries.get(),
+        stats.nodes,
+        stats.probes,
+        stats.exact_hits,
+        stats.failed_hits,
+        stats.misses,
+        stats.inserts,
+        stats.insert_skips,
+        stats.peak_entries,
     );
 }
 
@@ -305,8 +297,7 @@ fn print_stats(position: &Position) {
 fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
     let position = Position::new(opts.fen.clone(), opts.max_ply)
-        .with_min_cache_horizon(opts.min_cache_horizon)
-        .with_check_gen(!opts.no_check_gen);
+        .with_min_cache_horizon(opts.min_cache_horizon);
     let mut progress = progress_for(opts);
 
     let found = position.best_moves_with_progress(|event| match event {
@@ -347,8 +338,7 @@ fn run_fen_mode(opts: &FenOptions) {
     let to_stdout = matches!(destination, Destination::Stdout);
     let time_start = time::Instant::now();
     let position = Position::new(opts.fen.clone(), opts.max_ply)
-        .with_min_cache_horizon(opts.min_cache_horizon)
-        .with_check_gen(!opts.no_check_gen);
+        .with_min_cache_horizon(opts.min_cache_horizon);
 
     let mut progress = progress_for(opts);
 

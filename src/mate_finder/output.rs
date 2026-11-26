@@ -1,32 +1,23 @@
 //! Writers for the three solution output formats.
 //!
 //! Each writer takes an `impl std::io::Write` so the library performs no file
-//! I/O of its own; the caller owns the destination. The `lines` and `pgn`
-//! writers build on `for_each_solution`, which streams and keeps memory flat;
-//! only `dot` needs the DAG, because it is the only format that merges
+//! I/O of its own; the caller owns the destination. The `lines` writer builds
+//! on `for_each_solution`, which streams and keeps memory flat. The `pgn`
+//! writer walks the tree with the engine's own search and one shared memo.
+//! Only `dot` needs the DAG, because it is the only format that merges
 //! transpositions.
 
-use crate::mate_finder::position::{Position, SolutionGraph};
+use crate::mate_finder::position::{Memo, Position, SolutionGraph};
 use crate::mate_finder::types::{ChessLines, ChessMoves};
 use cozy_chess::util::display_san_move;
 #[cfg(test)]
 use cozy_chess::util::parse_san_move;
-use cozy_chess::{Board, GameStatus, Move};
-use hashbrown::HashMap;
+#[cfg(test)]
+use cozy_chess::GameStatus;
+use cozy_chess::{Board, Move};
 use std::io::Write;
 #[cfg(test)]
 use std::str::FromStr;
-
-/// One memo entry, mirroring the private `Entry` in `position.rs`.
-///
-/// The PGN writer needs its own copy because `Entry` is private. The fields
-/// are identical: an exact distance that is horizon-independent, and a
-/// failure bound that is only valid at or below the depth searched.
-#[derive(Clone, Copy, Default)]
-struct MemoEntry {
-    exact: Option<u16>,
-    failed_depth: u16,
-}
 
 /// Streams every forced-mate line as a flat list, one line per root-to-mate
 /// path, byte-identical to `get_solutions().to_string()`.
@@ -64,15 +55,19 @@ pub fn write_lines<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()>
 /// position is searched at most once. Creating a fresh memo per node would run
 /// a complete iterative-deepening search for every node, which is unusable on a
 /// deep mate.
+///
+/// The walk calls `Position::search_distance` and `Position::eval_node`, the
+/// same search as every other format, so it inherits check-only generation at
+/// the final ply and capture-first ordering at defender nodes.
 pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
     let fen = pos.board.to_string();
     writeln!(out, "[FEN \"{}\"]", fen)?;
     writeln!(out, "[SetUp \"1\"]")?;
     writeln!(out, "[Result \"*\"]")?;
     writeln!(out)?;
-    let mut cache = HashMap::<u64, MemoEntry>::new();
-    if let Some(root_distance) = search_distance_public(pos, &pos.board, true, &mut cache) {
-        write_pgn_tree(out, &pos.board, 0, root_distance, &mut cache)?;
+    let mut cache = Memo::default();
+    if let Some(root_distance) = pos.search_distance(&mut cache) {
+        write_pgn_tree(pos, out, &pos.board, 0, root_distance, &mut cache)?;
         write!(out, " ")?;
     }
     writeln!(out, "*")
@@ -86,14 +81,15 @@ pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
 ///
 /// `to_mate` is this node's distance, which the parent already knows because it
 /// is the `child_value` the parent followed. `cache` is the single shared memo,
-/// so no node is searched again; a child's distance is looked up and, on a
-/// miss, recovered with one bounded `eval_node` call.
+/// so no node is searched again; `pos.eval_node` performs the lookup and, on a
+/// miss, one bounded search with the engine's normal move ordering.
 fn write_pgn_tree<W: Write>(
+    pos: &Position,
     out: &mut W,
     board: &Board,
     ply: u32,
     to_mate: usize,
-    cache: &mut HashMap<u64, MemoEntry>,
+    cache: &mut Memo,
 ) -> std::io::Result<()> {
     let is_alpha = ply.is_multiple_of(2);
     let move_num = ply / 2 + 1;
@@ -112,7 +108,7 @@ fn write_pgn_tree<W: Write>(
 
     let mut kept: Vec<(String, Board, usize)> = Vec::new();
     for (san, child, _mv) in children {
-        let child_value = lookup_child_value(&child, !is_alpha, to_mate - 1, cache);
+        let child_value = pos.eval_node(&child, !is_alpha, to_mate - 1, cache);
         let Some(child_value) = child_value else {
             continue;
         };
@@ -146,163 +142,16 @@ fn write_pgn_tree<W: Write>(
         write!(out, "{}", label(san))?;
         if *value > 0 {
             write!(out, " ")?;
-            write_pgn_tree(out, child, ply + 1, *value, cache)?;
+            write_pgn_tree(pos, out, child, ply + 1, *value, cache)?;
         }
         write!(out, ")")?;
     }
 
     if main_value > 0 {
         write!(out, " ")?;
-        write_pgn_tree(out, main_child, ply + 1, main_value, cache)?;
+        write_pgn_tree(pos, out, main_child, ply + 1, main_value, cache)?;
     }
     Ok(())
-}
-
-/// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
-/// one memo, and returns the forced-mate distance in plies.
-///
-/// This is a public mirror of `Position::search_distance`, which is private.
-/// The logic is identical: the first horizon that yields a value is the exact
-/// minimum, because distances from an alpha root are odd and a shorter mate
-/// needs less horizon.
-fn search_distance_public(
-    pos: &Position,
-    board: &Board,
-    is_alpha: bool,
-    cache: &mut HashMap<u64, MemoEntry>,
-) -> Option<usize> {
-    for d in (1..=pos.max_ply).step_by(2) {
-        if let Some(v) = eval_node_public(board, is_alpha, d, cache) {
-            return Some(v);
-        }
-    }
-    None
-}
-
-/// Evaluates a position to get its forced-mate distance in plies.
-///
-/// A public mirror of the private `Position::eval_node`. The logic is
-/// identical: alpha takes the min over children, beta takes the max over
-/// children only if all children force mate. The memo holds exact distances
-/// and failure bounds.
-fn eval_node_public(
-    board: &Board,
-    is_alpha: bool,
-    remaining: usize,
-    cache: &mut HashMap<u64, MemoEntry>,
-) -> Option<usize> {
-    match board.status() {
-        GameStatus::Won => return if is_alpha { None } else { Some(0) },
-        GameStatus::Drawn => return None,
-        GameStatus::Ongoing => {}
-    }
-
-    if remaining == 0 {
-        return None;
-    }
-
-    let key = board.hash();
-    if let Some(entry) = cache.get(&key).copied() {
-        if let Some(exact) = entry.exact {
-            let exact = exact as usize;
-            return if exact <= remaining {
-                Some(exact)
-            } else {
-                None
-            };
-        }
-        if entry.failed_depth as usize >= remaining {
-            return None;
-        }
-    }
-
-    let result: Option<usize> = if is_alpha {
-        let mut min_d = usize::MAX;
-        board.generate_moves(|moves| {
-            for mv in moves {
-                let mut child = board.clone();
-                child.play_unchecked(mv);
-                let horizon = if min_d == usize::MAX {
-                    remaining - 1
-                } else {
-                    min_d.saturating_sub(1)
-                };
-                if let Some(d) = eval_node_public(&child, false, horizon, cache) {
-                    if d < min_d {
-                        min_d = d;
-                    }
-                }
-            }
-            false
-        });
-        if min_d == usize::MAX {
-            None
-        } else {
-            Some(min_d + 1)
-        }
-    } else {
-        let mut max_d = 0;
-        let mut all_win = true;
-        board.generate_moves(|moves| {
-            for mv in moves {
-                let mut child = board.clone();
-                child.play_unchecked(mv);
-                match eval_node_public(&child, true, remaining - 1, cache) {
-                    Some(d) => {
-                        if d > max_d {
-                            max_d = d;
-                        }
-                    }
-                    None => {
-                        all_win = false;
-                        break;
-                    }
-                }
-            }
-            !all_win
-        });
-        if all_win {
-            Some(max_d + 1)
-        } else {
-            None
-        }
-    };
-
-    let entry = cache.entry(key).or_default();
-    match result {
-        Some(d) => entry.exact = Some(d.min(u16::MAX as usize) as u16),
-        None => {
-            let bound = remaining.min(u16::MAX as usize) as u16;
-            entry.failed_depth = entry.failed_depth.max(bound);
-        }
-    }
-    result
-}
-
-/// Looks up a child position's distance, mirroring the child-distance lookup
-/// in `collect_solutions`.
-///
-/// The memo is consulted first, and on a miss the position is re-evaluated.
-/// The re-evaluation is necessary because the horizon narrowing in
-/// `eval_node` can leave some children's exact distances absent from the
-/// memo.
-fn lookup_child_value(
-    child: &Board,
-    is_alpha: bool,
-    horizon: usize,
-    cache: &mut HashMap<u64, MemoEntry>,
-) -> Option<usize> {
-    let key = child.hash();
-    if let Some(entry) = cache.get(&key).copied() {
-        if let Some(exact) = entry.exact {
-            let exact = exact as usize;
-            return if exact <= horizon { Some(exact) } else { None };
-        }
-        if entry.failed_depth as usize >= horizon {
-            return None;
-        }
-    }
-    eval_node_public(child, is_alpha, horizon, cache)
 }
 
 /// Writes the solution DAG in Graphviz DOT format.

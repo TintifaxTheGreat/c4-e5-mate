@@ -49,7 +49,7 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--no-check-gen]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N]
 cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
 ```
 
@@ -108,9 +108,13 @@ depends on the position. It is only available in `--fen` mode.
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be
 the mating move. The generated set is a superset of the genuine checking moves,
-so the answer is unchanged — it is faster, not different. This is on by
-default. `--no-check-gen` disables it; doing so only changes speed, never the
-answer. It is only available in `--fen` mode.
+so the answer is unchanged — it is faster, not different. This is unconditional
+and has no flag.
+
+Defender nodes try capturing moves before the rest, for the same reason in
+reverse: a defender node is abandoned as soon as one reply escapes mate, and
+capturing the mating piece is the most common escape, so finding it early skips
+whole subtrees. Also unconditional.
 
 > **Warning:** a single deep position can allocate gigabytes. Use `--max-mate`
 > and `--limit` to bound how deep and how many positions are attempted.
