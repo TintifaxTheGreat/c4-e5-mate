@@ -7,7 +7,9 @@
 //! Only `dot` needs the DAG, because it is the only format that merges
 //! transpositions.
 
-use crate::mate_finder::position::{Memo, Position, SolutionGraph};
+use crate::mate_finder::graph::SolutionGraph;
+use crate::mate_finder::memo::Memo;
+use crate::mate_finder::position::Position;
 use crate::mate_finder::types::{ChessLines, ChessMoves};
 use cozy_chess::util::display_san_move;
 #[cfg(test)]
