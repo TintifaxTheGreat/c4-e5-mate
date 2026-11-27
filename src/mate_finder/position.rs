@@ -42,6 +42,12 @@ pub struct SearchStats {
     pub peak_entries: u64,
     /// Inserts per remaining-horizon value; sums to `inserts`.
     pub horizon_inserts: [u64; HORIZON_BUCKETS],
+    /// The transposition table budget in megabytes actually in use for this
+    /// search: the value passed to `--memo-mb`, or the auto-chosen default.
+    pub table_mb: usize,
+    /// Peak resident set size of the process in megabytes, as recorded by the
+    /// kernel. This is the high-water mark, not the current value.
+    pub peak_rss_mb: usize,
 }
 
 /// A chess position together with a search depth.
@@ -122,19 +128,19 @@ impl Position {
     /// Sets the transposition table to a fixed-size table of `mb` megabytes.
     ///
     /// The table is allocated once and never grows; when a bucket is full the
-    /// shallowest entry is evicted. Omitting this keeps the default unbounded
-    /// hash map.
+    /// shallowest entry is evicted. Omitting this uses a default-sized table
+    /// based on available memory.
     pub fn with_memo_mb(mut self, mb: usize) -> Self {
         self.memo_mb = Some(mb);
         self
     }
 
-    /// Returns the memo to use for a search, falling back to a fresh unbounded
-    /// hash map when no fixed table has been configured.
-    pub(crate) fn memo_for(&self) -> Memo {
+    /// Returns the memo to use for a search, falling back to a default-sized
+    /// fixed table when no size has been configured.
+    pub(crate) fn memo_for(&self) -> FixedTable {
         match self.memo_mb {
-            Some(mb) => Memo::Fixed(FixedTable::with_megabytes(mb)),
-            None => Memo::default(),
+            Some(mb) => FixedTable::with_megabytes(mb),
+            None => FixedTable::default(),
         }
     }
 
@@ -157,6 +163,8 @@ impl Position {
             insert_skips: self.insert_skips.get(),
             peak_entries: self.peak_entries.get(),
             horizon_inserts,
+            table_mb: self.memo_mb.unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
+            peak_rss_mb: peak_rss_mb(),
         }
     }
 
@@ -572,6 +580,27 @@ impl Default for Position {
     fn default() -> Self {
         Self::with_board(Board::default(), DEFAULT_MAX_PLY)
     }
+}
+
+/// Peak resident set size of the current process in megabytes.
+///
+/// Reads `VmHWM` from `/proc/self/status`, which is the kernel's high-water
+/// mark: the maximum RSS the process has reached, not its current value.
+/// Returns 0 if the file cannot be read, so non-Linux platforms degrade
+/// quietly.
+fn peak_rss_mb() -> usize {
+    read_vm_hwm_kb().map(|kb| kb / 1024).unwrap_or(0)
+}
+
+fn read_vm_hwm_kb() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

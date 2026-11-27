@@ -56,7 +56,7 @@ fn apply_memo(position: Position, opts: &FenOptions) -> Position {
 fn print_stats(position: &Position) {
     let stats = position.stats();
     eprintln!(
-        "stats: nodes={} probes={} exact_hits={} failed_hits={} misses={} inserts={} insert_skips={} peak_entries={}",
+        "stats: nodes={} probes={} exact_hits={} failed_hits={} misses={} inserts={} insert_skips={} peak_entries={} table_mb={} peak_rss_mb={}",
         stats.nodes,
         stats.probes,
         stats.exact_hits,
@@ -65,6 +65,8 @@ fn print_stats(position: &Position) {
         stats.inserts,
         stats.insert_skips,
         stats.peak_entries,
+        stats.table_mb,
+        stats.peak_rss_mb,
     );
     let mut rows: Vec<(usize, u64)> = Vec::new();
     for (i, &count) in stats.horizon_inserts.iter().enumerate() {

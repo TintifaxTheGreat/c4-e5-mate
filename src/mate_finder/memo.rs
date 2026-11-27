@@ -1,7 +1,6 @@
 //! The transposition table shared by the forced-mate search.
 
-use hashbrown::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::Hasher;
 
 /// What is known about one position's forced-mate distance.
 ///
@@ -25,13 +24,14 @@ pub(crate) struct Entry {
 
 /// A `Hasher` that returns the 64-bit key unchanged.
 ///
-/// Valid only because the memo key is a Zobrist hash, which is uniformly
-/// distributed across all 64 bits. `hashbrown` takes the high 7 bits as a
-/// control tag and the low bits as the bucket index, so the key must be
-/// uniform in both — true of a Zobrist hash, but not of structured keys such
-/// as sequential integers. A pass-through hasher over such keys would cluster
-/// catastrophically; keep this type private to the memo so it cannot become a
-/// general-purpose utility.
+/// Valid only because the key is a Zobrist hash, which is uniformly
+/// distributed across all 64 bits. `std::collections::HashMap` uses a
+/// SwissTable design in which the high 7 bits of the hash become a control
+/// tag and the low bits index the bucket, so the key must be uniform in both
+/// — true of a Zobrist hash, but not of structured keys such as sequential
+/// integers. A pass-through hasher over such keys would cluster
+/// catastrophically; keep this type private to the crate so it cannot become
+/// a general-purpose utility.
 #[derive(Default)]
 pub(crate) struct IdentityHasher(u64);
 
@@ -53,57 +53,13 @@ impl Hasher for IdentityHasher {
 
 /// The transposition table used by the search.
 ///
-/// `Hash` is the unbounded `hashbrown` map keyed on the full 64-bit Zobrist
-/// hash; it grows without limit and is the default. `Fixed` is a
-/// [`FixedTable`] of bounded size that evicts the shallowest entry when a
-/// bucket is full, so memory is predictable and bounded by the allocation.
-/// Both answer the same queries and record the same facts; they differ only
-/// in what they retain when memory is scarce.
-pub(crate) enum Memo {
-    Hash(HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>),
-    Fixed(FixedTable),
-}
-
-impl Default for Memo {
-    fn default() -> Self {
-        Memo::Hash(HashMap::default())
-    }
-}
-
-impl Memo {
-    /// Returns the entry stored for `key`, if any.
-    pub(crate) fn get(&self, key: u64) -> Option<Entry> {
-        match self {
-            Memo::Hash(map) => map.get(&key).copied(),
-            Memo::Fixed(table) => table.get(key),
-        }
-    }
-
-    /// Inserts `entry` for `key` with the search horizon `remaining`.
-    ///
-    /// For `Hash` this overwrites any existing entry for the same key and
-    /// `remaining` is ignored. For `Fixed` the table uses `remaining` as the
-    /// eviction priority and evicts the shallowest entry in the bucket when
-    /// it is full, so the insert may displace an unrelated key.
-    pub(crate) fn insert(&mut self, key: u64, entry: Entry, remaining: usize) {
-        match self {
-            Memo::Hash(map) => {
-                map.insert(key, entry);
-            }
-            Memo::Fixed(table) => {
-                table.insert(key, entry, remaining);
-            }
-        }
-    }
-
-    /// Returns the number of live entries.
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Memo::Hash(map) => map.len(),
-            Memo::Fixed(table) => table.len(),
-        }
-    }
-}
+/// An unbounded hash map that once lived here was measured on the dense 13-ply
+/// position: 15% slower (16.50 s vs 14.38 s) and 6.3x the memory (1,675 MB vs
+/// 266 MB) than a 256 MB fixed table, because it rehashes and reallocates
+/// while the fixed table is one cache line per probe. It was dominated on both
+/// axes and was the direct cause of OOM kills on dense positions, so it has
+/// been removed.
+pub(crate) type Memo = FixedTable;
 
 /// One slot of the fixed-size table.
 ///
@@ -127,16 +83,123 @@ impl Memo {
 /// cannot truncate to 0 and make a live slot read as empty. An all-zero slot
 /// therefore means empty, which is what permits the table to be allocated as
 /// lazily-faulted zero pages.
+///
+/// The fields are plain integers rather than an embedded [`Entry`], because
+/// `Entry` holds an `Option<u16>` and Rust does not guarantee that `None` is
+/// encoded as all-zero bytes. The table is allocated from `alloc_zeroed`, so
+/// every field must be *valid* when zero, which only an all-integer layout
+/// guarantees. `exact == 0` therefore means "no exact distance known"; that
+/// encoding is free because a stored distance is always at least 1 (alpha
+/// nodes return `min_d + 1`, defender nodes `max_d + 1`, and a `Won` position
+/// returns before reaching the insert site).
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 pub(crate) struct Slot {
     key: u64,
-    entry: Entry,
+    exact: u16,
+    failed_depth: u16,
     horizon: u16,
+    /// Pads the slot to 16 bytes so four fill one 64-byte cache line exactly.
+    _pad: u16,
+}
+
+impl Slot {
+    /// Reconstitutes the stored knowledge, mapping `exact == 0` back to `None`.
+    fn entry(&self) -> Entry {
+        Entry {
+            exact: if self.exact == 0 {
+                None
+            } else {
+                Some(self.exact)
+            },
+            failed_depth: self.failed_depth,
+        }
+    }
+
+    /// Overwrites the knowledge fields, leaving `key` and `_pad` alone.
+    fn set_entry(&mut self, entry: Entry) {
+        self.exact = entry.exact.unwrap_or(0);
+        self.failed_depth = entry.failed_depth;
+    }
 }
 
 const SLOTS_PER_BUCKET: usize = 4;
 const MIN_BUCKETS: usize = 4;
 const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<Slot>();
+
+/// Upper bound on the automatically chosen table size.
+///
+/// 256 MB rather than something larger because a budget above the search's
+/// working set is close to pure waste: slots are 16 bytes but land at
+/// hash-scattered addresses, so each new entry typically faults in a fresh
+/// 4 KB page and uses a 256th of it. Resident memory therefore tracks
+/// `4 KB * entries` until the table saturates, not `16 bytes * entries`. On
+/// the dense 13-ply position a 256 MB table measured 14.38 s and 266 MB
+/// against a 1 GB table's 14.59 s and 1,028 MB, for 2.8% more nodes — faster
+/// and a quarter of the memory. Raise it with `--memo-mb` for positions deep
+/// enough to fill it.
+const DEFAULT_MEMO_CAP_MB: usize = 256;
+/// Lower bound, and the fallback where available memory cannot be read.
+const DEFAULT_MEMO_FLOOR_MB: usize = 16;
+/// Fallback when `/proc/meminfo` is unavailable, e.g. on non-Linux.
+const DEFAULT_MEMO_FALLBACK_MB: usize = 128;
+
+/// Memory the kernel reports as allocatable without swapping, in megabytes.
+///
+/// Reads `MemAvailable` from `/proc/meminfo`. Returns `None` on any failure,
+/// including on platforms without procfs.
+fn available_memory_mb() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+/// The table size used when `--memo-mb` is not given.
+///
+/// 40% of available memory, clamped. The fraction rarely binds in practice:
+/// on a machine with several gigabytes free the cap decides instead.
+pub(crate) fn default_memo_mb() -> usize {
+    match available_memory_mb() {
+        Some(mb) => (mb * 2 / 5).clamp(DEFAULT_MEMO_FLOOR_MB, DEFAULT_MEMO_CAP_MB),
+        None => DEFAULT_MEMO_FALLBACK_MB,
+    }
+}
+
+/// Allocates `n` zeroed slots without writing to them.
+///
+/// `Vec::resize_with` would touch every slot, so the full budget would be
+/// paid in resident memory and in `memset` time before the search even
+/// starts — a 3-ply mate measured 1,052 MB and 0.47 s against a 1 GB budget.
+/// `alloc_zeroed` instead hands back fresh anonymous pages, which Linux backs
+/// with the shared zero page until written, so resident memory tracks the
+/// slots actually touched rather than the budget reserved. A generous default
+/// becomes an address-space reservation rather than a cost.
+///
+/// On platforms without that behaviour this is merely no worse than an
+/// explicit zeroing loop; correctness does not depend on it.
+fn zeroed_slots(n: usize) -> Vec<Slot> {
+    let layout = std::alloc::Layout::array::<Slot>(n).expect("slot array layout");
+    // SAFETY: `Slot` is `#[repr(C)]` and every field is an integer, so the
+    // all-zero bit pattern is a valid `Slot` — key 0, `exact` 0 meaning
+    // absent, `horizon` 0 meaning empty. `alloc_zeroed` returns a block of
+    // `layout.size()` zeroed bytes aligned to `align_of::<Slot>()`, which is
+    // exactly what `Vec<Slot>` requires of its buffer, and `layout` was built
+    // by `Layout::array::<Slot>(n)` so it matches the layout `Vec` itself
+    // would use for `n` elements. Length and capacity are both `n`, so the
+    // `Vec` owns the entire block and will free it with the same layout.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut Slot;
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Vec::from_raw_parts(ptr, n, n)
+    }
+}
 
 /// A fixed-size transposition table with 4-way bucketed slots.
 ///
@@ -176,10 +239,8 @@ impl FixedTable {
         if buckets < MIN_BUCKETS {
             buckets = MIN_BUCKETS;
         }
-        let mut slots = Vec::with_capacity(buckets * SLOTS_PER_BUCKET);
-        slots.resize_with(buckets * SLOTS_PER_BUCKET, Slot::default);
         Self {
-            slots,
+            slots: zeroed_slots(buckets * SLOTS_PER_BUCKET),
             mask: buckets - 1,
             len: 0,
         }
@@ -192,7 +253,7 @@ impl FixedTable {
         for i in 0..SLOTS_PER_BUCKET {
             let slot = &self.slots[base + i];
             if slot.horizon != 0 && slot.key == key {
-                return Some(slot.entry);
+                return Some(slot.entry());
             }
         }
         None
@@ -208,7 +269,7 @@ impl FixedTable {
         for i in 0..SLOTS_PER_BUCKET {
             let idx = base + i;
             if self.slots[idx].horizon != 0 && self.slots[idx].key == key {
-                self.slots[idx].entry = entry;
+                self.slots[idx].set_entry(entry);
                 self.slots[idx].horizon = horizon;
                 return;
             }
@@ -218,7 +279,7 @@ impl FixedTable {
             let idx = base + i;
             if self.slots[idx].horizon == 0 {
                 self.slots[idx].key = key;
-                self.slots[idx].entry = entry;
+                self.slots[idx].set_entry(entry);
                 self.slots[idx].horizon = horizon;
                 self.len += 1;
                 return;
@@ -233,13 +294,19 @@ impl FixedTable {
             }
         }
         self.slots[victim].key = key;
-        self.slots[victim].entry = entry;
+        self.slots[victim].set_entry(entry);
         self.slots[victim].horizon = horizon;
     }
 
     /// Returns the number of occupied slots, tracked incrementally.
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+}
+
+impl Default for FixedTable {
+    fn default() -> Self {
+        Self::with_megabytes(default_memo_mb())
     }
 }
 
@@ -474,5 +541,21 @@ mod tests {
             t.insert(i.wrapping_mul(0x9E37_79B9_7F4A_7C15), entry, (i % 9 + 1) as usize);
         }
         assert!(t.len() <= MIN_BUCKETS * SLOTS_PER_BUCKET);
+    }
+
+    #[test]
+    fn default_memo_mb_is_within_bounds() {
+        let mb = default_memo_mb();
+        assert!(mb >= DEFAULT_MEMO_FLOOR_MB, "mb={mb}");
+        assert!(mb <= DEFAULT_MEMO_CAP_MB, "mb={mb}");
+    }
+
+    /// The default table must be usable, not merely allocatable.
+    #[test]
+    fn default_table_stores_and_retrieves() {
+        let mut t = FixedTable::default();
+        let entry = Entry { exact: Some(5), failed_depth: 0 };
+        t.insert(0x1234_5678, entry, 5);
+        assert!(same(t.get(0x1234_5678), Some(entry)));
     }
 }

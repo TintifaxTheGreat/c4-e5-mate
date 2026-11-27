@@ -12,7 +12,6 @@ categories = ["games"]
 
 [dependencies]
 cozy-chess = "0.3"
-hashbrown = "0.17"
 # rayon = "1.8"
 log = { version = "0.4", features = ["release_max_level_off"] }
 simple-logging = "2.0"
