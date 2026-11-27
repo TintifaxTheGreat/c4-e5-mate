@@ -22,7 +22,7 @@ impl Position {
     /// its position, and the line must end in checkmate with the final
     /// position's distance being 0.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         self.verify_line_with(moves, &mut cache)
     }
 
@@ -65,7 +65,7 @@ impl Position {
     /// Returns the forced-mate distance and whether `moves` is an optimal
     /// line, sharing a single memo between the two.
     pub fn check_line(&self, moves: &[Move]) -> (Option<usize>, bool) {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         let distance = self.distance_with(&mut cache);
         let ok = self.verify_line_with(moves, &mut cache);
         (distance, ok)
@@ -87,7 +87,7 @@ impl Position {
     ///
     /// `f` is never called if there is no forced mate within `max_ply`.
     pub fn for_each_solution(&self, mut f: impl FnMut(&[Move])) {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         let Some(target_depth) = self.search_distance(&mut cache) else {
             return;
         };
@@ -165,7 +165,7 @@ impl Position {
                 child.play_unchecked(mv);
 
                 let child_value = cache
-                    .get(&child.hash())
+                    .get(child.hash())
                     .and_then(|entry| entry.exact)
                     .map(|exact| exact as usize)
                     .or_else(|| self.eval_node(&child, !is_alpha, to_mate - 1, cache));

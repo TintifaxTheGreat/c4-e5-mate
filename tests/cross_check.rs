@@ -3,7 +3,11 @@
 //! The reference is a plain full-width recursive search with a straightforward
 //! memo, written independently of the engine's search. Agreement on a large
 //! sample therefore validates the engine's depth-keyed memo and line
-//! enumeration against a simple oracle.
+//! enumeration against a simple oracle. Each position is checked twice — once
+//! with the unbounded memo and once with `--memo-mb 0`, the minimum 16-slot
+//! table, which is far smaller than the search and so forces a victim choice
+//! on nearly every insert — because eviction must only cost time and never
+//! change an answer.
 //!
 //! The sample sizes below are kept small enough for a normal `cargo test`.
 //! Raise them when changing the search: 20000 scattered and 3000 playout
@@ -124,8 +128,12 @@ fn reference(fen: &str, max_ply: usize) -> Vec<String> {
     out
 }
 
-fn app(fen: &str, max_ply: usize) -> Vec<String> {
+fn app(fen: &str, max_ply: usize, memo_mb: Option<usize>) -> Vec<String> {
     let p = Position::new(fen.to_string(), max_ply);
+    let p = match memo_mb {
+        Some(mb) => p.with_memo_mb(mb),
+        None => p,
+    };
     let s = p.get_solutions().to_string();
     if s.is_empty() {
         return Vec::new();
@@ -240,7 +248,7 @@ fn kings_adjacent(b: &Board) -> bool {
 #[test]
 fn cross_check_scattered() {
     let mut rng = Rng(0x2024_1120_dead_beef);
-    let (mut checked, mut mates, mut mismatches) = (0, 0, 0);
+    let (mut checked, mut mates, mut mismatches, mut bounded_mismatches) = (0, 0, 0, 0);
     while checked < 3000 {
         let Some(b) = scattered_position(&mut rng) else {
             continue;
@@ -256,7 +264,7 @@ fn cross_check_scattered() {
         checked += 1;
         let ply = if checked % 7 == 0 { 5 } else { 3 };
         let r = reference(&fen, ply);
-        let a = app(&fen, ply);
+        let a = app(&fen, ply, None);
         if !r.is_empty() {
             mates += 1;
         }
@@ -269,18 +277,32 @@ fn cross_check_scattered() {
                 );
             }
         }
+        let bounded = app(&fen, ply, Some(0));
+        if r != bounded {
+            bounded_mismatches += 1;
+            if bounded_mismatches <= 5 {
+                println!(
+                    "BOUNDED MISMATCH {} ply={}\n  ref     = {:?}\n  bounded = {:?}",
+                    fen, ply, r, bounded
+                );
+            }
+        }
     }
     println!(
-        "SCATTERED={} with_mate={} mismatches={}",
-        checked, mates, mismatches
+        "SCATTERED={} with_mate={} mismatches={} bounded_mismatches={}",
+        checked, mates, mismatches, bounded_mismatches
     );
     assert_eq!(mismatches, 0, "engine disagrees with reference solver");
+    assert_eq!(
+        bounded_mismatches, 0,
+        "bounded memo disagrees with reference solver"
+    );
 }
 
 #[test]
 fn cross_check_playouts() {
     let mut rng = Rng(0x5151_9a7e_1234_abcd);
-    let (mut checked, mut mates, mut castling, mut ep, mut mismatches) = (0, 0, 0, 0, 0);
+    let (mut checked, mut mates, mut castling, mut ep, mut mismatches, mut bounded_mismatches) = (0, 0, 0, 0, 0, 0);
     while checked < 400 {
         let Some(b) = playout_position(&mut rng) else {
             continue;
@@ -294,7 +316,7 @@ fn cross_check_playouts() {
             ep += 1;
         }
         let r = reference(&fen, 3);
-        let a = app(&fen, 3);
+        let a = app(&fen, 3, None);
         if !r.is_empty() {
             mates += 1;
         }
@@ -304,20 +326,34 @@ fn cross_check_playouts() {
                 println!("PLAYOUT MISMATCH {}\n  ref = {:?}\n  app = {:?}", fen, r, a);
             }
         }
+        let bounded = app(&fen, 3, Some(0));
+        if r != bounded {
+            bounded_mismatches += 1;
+            if bounded_mismatches <= 5 {
+                println!(
+                    "PLAYOUT BOUNDED MISMATCH {}\n  ref     = {:?}\n  bounded = {:?}",
+                    fen, r, bounded
+                );
+            }
+        }
     }
     println!(
-        "PLAYOUTS={} with_castling_rights={} with_ep={} with_mate={} mismatches={}",
-        checked, castling, ep, mates, mismatches
+        "PLAYOUTS={} with_castling_rights={} with_ep={} with_mate={} mismatches={} bounded_mismatches={}",
+        checked, castling, ep, mates, mismatches, bounded_mismatches
     );
     assert_eq!(mismatches, 0);
+    assert_eq!(
+        bounded_mismatches, 0,
+        "bounded memo disagrees with reference solver"
+    );
 }
 
 #[test]
 fn mating_side_mated_is_not_a_solution() {
     // Black's Qxb7 checkmates White, the side trying to mate.
     let fen = "2k5/K7/8/8/5R2/2P2Q2/1q4r1/8 w - - 0 1";
-    assert_eq!(app(fen, 3), reference(fen, 3));
-    assert!(app(fen, 3).is_empty());
+    assert_eq!(app(fen, 3, None), reference(fen, 3));
+    assert!(app(fen, 3, None).is_empty());
 
     // White is already checkmated / stalemated: no solutions.
     for fen in [
@@ -379,7 +415,7 @@ fn speed_vs_reference() {
     );
     for (fen, ply, name) in CASES {
         let t = std::time::Instant::now();
-        let a = app(fen, *ply);
+        let a = app(fen, *ply, None);
         let ta = t.elapsed();
 
         let t = std::time::Instant::now();

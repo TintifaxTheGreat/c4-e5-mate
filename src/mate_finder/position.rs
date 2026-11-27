@@ -2,11 +2,13 @@ use super::checks::check_masks;
 #[cfg(debug_assertions)]
 use super::checks::validate_check_gen;
 use super::constants::*;
-use super::memo::{Entry, Memo};
+use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{Board, GameStatus, Move};
 use std::cell::Cell;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
+
+const HORIZON_BUCKETS: usize = 64;
 
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
@@ -38,6 +40,8 @@ pub struct SearchStats {
     pub insert_skips: u64,
     /// Largest number of live memo entries seen.
     pub peak_entries: u64,
+    /// Inserts per remaining-horizon value; sums to `inserts`.
+    pub horizon_inserts: [u64; HORIZON_BUCKETS],
 }
 
 /// A chess position together with a search depth.
@@ -57,10 +61,12 @@ pub struct Position {
     insert_skips: Cell<u64>,
     nodes: Cell<u64>,
     peak_entries: Cell<u64>,
+    horizon_inserts: [Cell<u64>; HORIZON_BUCKETS],
     /// Nodes whose remaining horizon is below this value are not memoised.
     /// The default of 1 inserts every non-terminal node, reproducing the
     /// unfiltered table; raising it trades memory for recomputation.
     min_cache_horizon: usize,
+    memo_mb: Option<usize>,
 }
 
 impl Position {
@@ -94,7 +100,9 @@ impl Position {
             insert_skips: Cell::new(0),
             nodes: Cell::new(0),
             peak_entries: Cell::new(0),
+            horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
             min_cache_horizon: 1,
+            memo_mb: None,
         }
     }
 
@@ -111,11 +119,34 @@ impl Position {
         self
     }
 
+    /// Sets the transposition table to a fixed-size table of `mb` megabytes.
+    ///
+    /// The table is allocated once and never grows; when a bucket is full the
+    /// shallowest entry is evicted. Omitting this keeps the default unbounded
+    /// hash map.
+    pub fn with_memo_mb(mut self, mb: usize) -> Self {
+        self.memo_mb = Some(mb);
+        self
+    }
+
+    /// Returns the memo to use for a search, falling back to a fresh unbounded
+    /// hash map when no fixed table has been configured.
+    pub(crate) fn memo_for(&self) -> Memo {
+        match self.memo_mb {
+            Some(mb) => Memo::Fixed(FixedTable::with_megabytes(mb)),
+            None => Memo::default(),
+        }
+    }
+
     /// Returns a snapshot of the search counters.
     ///
     /// The live counters are `Cell`s so `eval_node` can update them through
     /// `&self`; this copies them into one plain value for reporting.
     pub fn stats(&self) -> SearchStats {
+        let mut horizon_inserts = [0u64; HORIZON_BUCKETS];
+        for (i, cell) in self.horizon_inserts.iter().enumerate() {
+            horizon_inserts[i] = cell.get();
+        }
         SearchStats {
             nodes: self.nodes.get(),
             probes: self.probes.get(),
@@ -125,6 +156,7 @@ impl Position {
             inserts: self.inserts.get(),
             insert_skips: self.insert_skips.get(),
             peak_entries: self.peak_entries.get(),
+            horizon_inserts,
         }
     }
 
@@ -188,7 +220,7 @@ impl Position {
         self.nodes.set(self.nodes.get() + 1);
         let key = board.hash();
         self.probes.set(self.probes.get() + 1);
-        if let Some(entry) = cache.get(&key).copied() {
+        if let Some(entry) = cache.get(key) {
             if let Some(exact) = entry.exact {
                 self.exact_hits.set(self.exact_hits.get() + 1);
                 let exact = exact as usize;
@@ -307,15 +339,33 @@ impl Position {
             return result;
         }
 
-        let entry: &mut Entry = cache.entry(key).or_default();
-        self.inserts.set(self.inserts.get() + 1);
-        match result {
-            Some(d) => entry.exact = Some(d.min(u16::MAX as usize) as u16),
-            None => {
-                let bound = remaining.min(u16::MAX as usize) as u16;
-                entry.failed_depth = entry.failed_depth.max(bound);
+        let existing = cache.get(key);
+        let entry = match existing {
+            Some(mut e) => {
+                match result {
+                    Some(d) => e.exact = Some(d.min(u16::MAX as usize) as u16),
+                    None => {
+                        let bound = remaining.min(u16::MAX as usize) as u16;
+                        e.failed_depth = e.failed_depth.max(bound);
+                    }
+                }
+                e
             }
-        }
+            None => match result {
+                Some(d) => Entry {
+                    exact: Some(d.min(u16::MAX as usize) as u16),
+                    failed_depth: 0,
+                },
+                None => Entry {
+                    exact: None,
+                    failed_depth: remaining.min(u16::MAX as usize) as u16,
+                },
+            },
+        };
+        self.inserts.set(self.inserts.get() + 1);
+        let bucket = remaining.min(HORIZON_BUCKETS - 1);
+        self.horizon_inserts[bucket].set(self.horizon_inserts[bucket].get() + 1);
+        cache.insert(key, entry, remaining);
         result
     }
 
@@ -325,7 +375,7 @@ impl Position {
     /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
     /// for a correct `bm #N`. No lines are enumerated.
     pub fn mate_distance(&self) -> Option<usize> {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         self.distance_with(&mut cache)
     }
 
@@ -341,7 +391,7 @@ impl Position {
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<usize> {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         self.search_distance_with_progress(&mut cache, Some(&mut on_progress))
     }
 
@@ -413,7 +463,7 @@ impl Position {
     /// distance at all is taken. The line ends when the distance reaches 0,
     /// which is checkmate.
     pub fn principal_variation(&self) -> Option<Vec<Move>> {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         let root_distance = self.search_distance(&mut cache)?;
         let mut line = Vec::new();
         let mut board = self.board.clone();
@@ -429,7 +479,7 @@ impl Position {
                     let mut child = board.clone();
                     child.play_unchecked(mv);
                     let memoised = cache
-                        .get(&child.hash())
+                        .get(child.hash())
                         .and_then(|entry| entry.exact)
                         .map(|exact| exact as usize);
                     let value = match memoised {
@@ -492,7 +542,7 @@ impl Position {
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<(usize, Vec<Move>)> {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         let root_distance =
             self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
         let mut best = Vec::new();
@@ -501,7 +551,7 @@ impl Position {
                 let mut child = self.board.clone();
                 child.play_unchecked(mv);
                 let memoised = cache
-                    .get(&child.hash())
+                    .get(child.hash())
                     .and_then(|entry| entry.exact)
                     .map(|exact| exact as usize);
                 let value = match memoised {

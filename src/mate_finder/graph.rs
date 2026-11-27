@@ -1,7 +1,13 @@
-use super::memo::Memo;
+use super::memo::{IdentityHasher, Memo};
 use super::position::Position;
 use cozy_chess::{Board, GameStatus, Move};
-use hashbrown::HashMap;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
+/// The DAG node index is keyed by Zobrist hash, so the identity hasher applies
+/// for the same reason it does in the memo: the key is already uniformly
+/// distributed across all 64 bits, and rehashing it is wasted work.
+type NodeIndex = HashMap<u64, u32, BuildHasherDefault<IdentityHasher>>;
 
 /// One position in the solution DAG.
 pub struct SolutionNode {
@@ -41,10 +47,10 @@ impl Position {
     /// every child whose distance is at most one less. Distance strictly
     /// decreases along every edge, so the graph is acyclic.
     pub fn solution_graph(&self) -> Option<SolutionGraph> {
-        let mut cache = Memo::default();
+        let mut cache = self.memo_for();
         let root_distance = self.search_distance(&mut cache)?;
         let mut graph = SolutionGraph { nodes: Vec::new() };
-        let mut index = HashMap::<u64, u32>::new();
+        let mut index = NodeIndex::default();
         self.build_graph_node(
             &self.board,
             root_distance,
@@ -68,7 +74,7 @@ impl Position {
         distance: usize,
         is_alpha: bool,
         graph: &mut SolutionGraph,
-        index: &mut HashMap<u64, u32>,
+        index: &mut NodeIndex,
         cache: &mut Memo,
     ) -> u32 {
         let hash = board.hash();
@@ -94,7 +100,7 @@ impl Position {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
                 let child_value = cache
-                    .get(&child.hash())
+                    .get(child.hash())
                     .and_then(|entry| entry.exact)
                     .map(|exact| exact as usize)
                     .or_else(|| self.eval_node(&child, !is_alpha, distance - 1, cache));

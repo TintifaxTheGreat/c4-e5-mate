@@ -46,6 +46,13 @@ fn progress_for(opts: &FenOptions) -> Progress {
     progress
 }
 
+fn apply_memo(position: Position, opts: &FenOptions) -> Position {
+    match opts.memo_mb {
+        Some(mb) => position.with_memo_mb(mb),
+        None => position,
+    }
+}
+
 fn print_stats(position: &Position) {
     let stats = position.stats();
     eprintln!(
@@ -59,6 +66,24 @@ fn print_stats(position: &Position) {
         stats.insert_skips,
         stats.peak_entries,
     );
+    let mut rows: Vec<(usize, u64)> = Vec::new();
+    for (i, &count) in stats.horizon_inserts.iter().enumerate() {
+        if count != 0 {
+            rows.push((i, count));
+        }
+    }
+    rows.reverse();
+    let total: u64 = rows.iter().map(|(_, c)| *c).sum();
+    let mut above: u64 = 0;
+    for (horizon, count) in rows.iter().rev() {
+        eprintln!(
+            "horizon {:>4}  inserts {:>10}  cumulative>= {:>10}",
+            horizon,
+            count,
+            total - above
+        );
+        above += count;
+    }
 }
 
 /// Reports the forced-mate distance once, then every root move that achieves
@@ -69,8 +94,11 @@ fn print_stats(position: &Position) {
 /// it per move would be noise.
 fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
-    let position = Position::new(opts.fen.clone(), opts.max_ply)
-        .with_min_cache_horizon(opts.min_cache_horizon);
+    let position = apply_memo(
+        Position::new(opts.fen.clone(), opts.max_ply)
+            .with_min_cache_horizon(opts.min_cache_horizon),
+        opts,
+    );
     let mut progress = progress_for(opts);
 
     let found = position.best_moves_with_progress(|event| match event {
@@ -110,8 +138,11 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
     let to_stdout = matches!(destination, Destination::Stdout);
     let time_start = time::Instant::now();
-    let position = Position::new(opts.fen.clone(), opts.max_ply)
-        .with_min_cache_horizon(opts.min_cache_horizon);
+    let position = apply_memo(
+        Position::new(opts.fen.clone(), opts.max_ply)
+            .with_min_cache_horizon(opts.min_cache_horizon),
+        opts,
+    );
 
     let mut progress = progress_for(opts);
 

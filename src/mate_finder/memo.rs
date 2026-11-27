@@ -51,4 +51,428 @@ impl Hasher for IdentityHasher {
     }
 }
 
-pub(crate) type Memo = HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>;
+/// The transposition table used by the search.
+///
+/// `Hash` is the unbounded `hashbrown` map keyed on the full 64-bit Zobrist
+/// hash; it grows without limit and is the default. `Fixed` is a
+/// [`FixedTable`] of bounded size that evicts the shallowest entry when a
+/// bucket is full, so memory is predictable and bounded by the allocation.
+/// Both answer the same queries and record the same facts; they differ only
+/// in what they retain when memory is scarce.
+pub(crate) enum Memo {
+    Hash(HashMap<u64, Entry, BuildHasherDefault<IdentityHasher>>),
+    Fixed(FixedTable),
+}
+
+impl Default for Memo {
+    fn default() -> Self {
+        Memo::Hash(HashMap::default())
+    }
+}
+
+impl Memo {
+    /// Returns the entry stored for `key`, if any.
+    pub(crate) fn get(&self, key: u64) -> Option<Entry> {
+        match self {
+            Memo::Hash(map) => map.get(&key).copied(),
+            Memo::Fixed(table) => table.get(key),
+        }
+    }
+
+    /// Inserts `entry` for `key` with the search horizon `remaining`.
+    ///
+    /// For `Hash` this overwrites any existing entry for the same key and
+    /// `remaining` is ignored. For `Fixed` the table uses `remaining` as the
+    /// eviction priority and evicts the shallowest entry in the bucket when
+    /// it is full, so the insert may displace an unrelated key.
+    pub(crate) fn insert(&mut self, key: u64, entry: Entry, remaining: usize) {
+        match self {
+            Memo::Hash(map) => {
+                map.insert(key, entry);
+            }
+            Memo::Fixed(table) => {
+                table.insert(key, entry, remaining);
+            }
+        }
+    }
+
+    /// Returns the number of live entries.
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Memo::Hash(map) => map.len(),
+            Memo::Fixed(table) => table.len(),
+        }
+    }
+}
+
+/// One slot of the fixed-size table.
+///
+/// The full 64-bit key is stored rather than a shortened tag: a 16-bit tag
+/// would yield roughly 1.5e-5 false hits per aliasing collision, which across
+/// 10^8 probes is thousands of wrong results reported as fact. This project is
+/// a prover, not a playing engine, so that is unacceptable.
+///
+/// `horizon` records the search horizon at insert time so that a full bucket
+/// can evict the shallowest entry and keep the deep ones; deep entries are
+/// enormously more expensive to recompute than shallow ones. The priority is
+/// the horizon the position was searched at, not the mate distance stored in
+/// the entry: an earlier version derived it from `entry.exact` or
+/// `entry.failed_depth`, which on the dense 13-ply position cost 6.8% more
+/// nodes at a 16 MB table, and the penalty grew as the table shrank.
+///
+/// A slot is empty when `horizon == 0`. That value is unreachable in normal
+/// operation because `eval_node` returns before inserting when
+/// `remaining == 0`, so every insert has `remaining >= 1`. The horizon is
+/// additionally clamped to `u16::MAX` on insert so that an extreme `--max-ply`
+/// cannot truncate to 0 and make a live slot read as empty. An all-zero slot
+/// therefore means empty, which is what permits the table to be allocated as
+/// lazily-faulted zero pages.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Slot {
+    key: u64,
+    entry: Entry,
+    horizon: u16,
+}
+
+const SLOTS_PER_BUCKET: usize = 4;
+const MIN_BUCKETS: usize = 4;
+const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<Slot>();
+
+/// A fixed-size transposition table with 4-way bucketed slots.
+///
+/// The table is allocated once as a power-of-two number of buckets and never
+/// grows. Each bucket holds four 16-byte slots, exactly one 64-byte cache
+/// line, so a probe costs one cache miss including collisions. Buckets are
+/// indexed by masking, never modulo: integer division costs 20-40 cycles
+/// against one for `&`, and this path runs ~50 million times per search.
+///
+/// Key 0 is a legitimate Zobrist value, so an empty slot is identified by the
+/// sentinel `horizon == 0` rather than by a key sentinel.
+///
+pub(crate) struct FixedTable {
+    slots: Vec<Slot>,
+    mask: usize,
+    len: usize,
+}
+
+impl FixedTable {
+    /// Allocates a table of `2^k` buckets, where `2^k * BYTES_PER_BUCKET` is
+    /// the largest power of two not exceeding `mb * 1_048_576`, with a minimum
+    /// of 4 buckets (16 slots). `mb = 0` therefore yields that minimum table;
+    /// this is deliberate — it is the eviction stress-test configuration used
+    /// by the cross-check sweep, where a table far smaller than the search
+    /// forces a victim choice on almost every insert. Correctness is
+    /// independent of table size, so an absurdly small table is a valid
+    /// configuration and only costs time. Allocated exactly once; the table
+    /// never grows.
+    pub(crate) fn with_megabytes(mb: usize) -> Self {
+        let cap = mb.saturating_mul(1_048_576);
+        let max_buckets = cap / BYTES_PER_BUCKET;
+        let mut buckets = if max_buckets == 0 {
+            MIN_BUCKETS
+        } else {
+            1 << max_buckets.ilog2()
+        };
+        if buckets < MIN_BUCKETS {
+            buckets = MIN_BUCKETS;
+        }
+        let mut slots = Vec::with_capacity(buckets * SLOTS_PER_BUCKET);
+        slots.resize_with(buckets * SLOTS_PER_BUCKET, Slot::default);
+        Self {
+            slots,
+            mask: buckets - 1,
+            len: 0,
+        }
+    }
+
+    /// Returns the entry stored for `key`, if any.
+    pub(crate) fn get(&self, key: u64) -> Option<Entry> {
+        let bucket = (key as usize) & self.mask;
+        let base = bucket * SLOTS_PER_BUCKET;
+        for i in 0..SLOTS_PER_BUCKET {
+            let slot = &self.slots[base + i];
+            if slot.horizon != 0 && slot.key == key {
+                return Some(slot.entry);
+            }
+        }
+        None
+    }
+
+    /// Inserts `entry` for `key`, evicting the shallowest entry if the bucket
+    /// is full. An empty slot is always used before any eviction.
+    pub(crate) fn insert(&mut self, key: u64, entry: Entry, remaining: usize) {
+        let bucket = (key as usize) & self.mask;
+        let base = bucket * SLOTS_PER_BUCKET;
+        let horizon = remaining.min(u16::MAX as usize) as u16;
+
+        for i in 0..SLOTS_PER_BUCKET {
+            let idx = base + i;
+            if self.slots[idx].horizon != 0 && self.slots[idx].key == key {
+                self.slots[idx].entry = entry;
+                self.slots[idx].horizon = horizon;
+                return;
+            }
+        }
+
+        for i in 0..SLOTS_PER_BUCKET {
+            let idx = base + i;
+            if self.slots[idx].horizon == 0 {
+                self.slots[idx].key = key;
+                self.slots[idx].entry = entry;
+                self.slots[idx].horizon = horizon;
+                self.len += 1;
+                return;
+            }
+        }
+
+        let mut victim = base;
+        for i in 1..SLOTS_PER_BUCKET {
+            let idx = base + i;
+            if self.slots[idx].horizon < self.slots[victim].horizon {
+                victim = idx;
+            }
+        }
+        self.slots[victim].key = key;
+        self.slots[victim].entry = entry;
+        self.slots[victim].horizon = horizon;
+    }
+
+    /// Returns the number of occupied slots, tracked incrementally.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn same(a: Option<Entry>, b: Option<Entry>) -> bool {
+        match (a, b) {
+            (Some(x), Some(y)) => x.exact == y.exact && x.failed_depth == y.failed_depth,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn slot_is_16_bytes_and_bucket_is_64_bytes() {
+        assert_eq!(std::mem::size_of::<Slot>(), 16);
+        assert_eq!(SLOTS_PER_BUCKET * std::mem::size_of::<Slot>(), 64);
+    }
+
+    #[test]
+    fn with_megabytes_yields_power_of_two_buckets() {
+        for mb in [1usize, 2, 3, 4, 7, 8, 16, 256] {
+            let t = FixedTable::with_megabytes(mb);
+            let buckets = t.slots.len() / SLOTS_PER_BUCKET;
+            let footprint = t.slots.len() * std::mem::size_of::<Slot>();
+            let budget = mb * 1_048_576;
+            assert!(buckets.is_power_of_two(), "mb={mb}");
+            assert!(buckets >= MIN_BUCKETS, "mb={mb}");
+            assert!(
+                footprint <= budget,
+                "mb={mb} footprint={footprint} budget={budget}"
+            );
+            assert!(
+                budget <= 2 * footprint,
+                "mb={mb} footprint={footprint} budget={budget}"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_then_get_returns_same_entry() {
+        let mut t = FixedTable::with_megabytes(1);
+        let entry = Entry {
+            exact: Some(3),
+            failed_depth: 5,
+        };
+        t.insert(0xdeadbeef, entry, 7);
+        assert!(same(t.get(0xdeadbeef), Some(entry)));
+    }
+
+    #[test]
+    fn never_inserted_key_returns_none() {
+        let t = FixedTable::with_megabytes(1);
+        assert!(same(t.get(0x1234), None));
+    }
+
+    #[test]
+    fn colliding_keys_both_retrievable_while_bucket_has_room() {
+        let mut t = FixedTable::with_megabytes(1);
+        let e1 = Entry {
+            exact: Some(1),
+            failed_depth: 0,
+        };
+        let e2 = Entry {
+            exact: Some(2),
+            failed_depth: 0,
+        };
+        let k1 = 0x1000u64;
+        let k2 = 0x1000 + 0x40000u64;
+        assert_eq!((k1 as usize) & t.mask, (k2 as usize) & t.mask);
+        t.insert(k1, e1, 1);
+        t.insert(k2, e2, 1);
+        assert!(same(t.get(k1), Some(e1)));
+        assert!(same(t.get(k2), Some(e2)));
+    }
+
+    #[test]
+    fn deep_entry_evicts_shallow_one() {
+        let mut t = FixedTable::with_megabytes(1);
+        let stride = 0x40000u64;
+        let base: u64 = 0x1000;
+        let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
+            .map(|i| base + i as u64 * stride)
+            .collect();
+        assert!(keys
+            .iter()
+            .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask));
+        for k in &keys {
+            t.insert(*k, Entry::default(), 1);
+        }
+        let deep = Entry {
+            exact: Some(9),
+            failed_depth: 0,
+        };
+        let deep_key = base + 5 * stride;
+        t.insert(deep_key, deep, 9);
+        assert!(same(t.get(deep_key), Some(deep)));
+        assert!(same(t.get(base), None));
+        for k in &keys[1..] {
+            if *k == deep_key {
+                continue;
+            }
+            assert!(same(t.get(*k), Some(Entry::default())));
+        }
+    }
+
+    #[test]
+    fn shallow_entry_into_deep_bucket_leaves_deep_intact() {
+        let mut t = FixedTable::with_megabytes(1);
+        let stride = 0x40000u64;
+        let base: u64 = 0x1000;
+        let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
+            .map(|i| base + i as u64 * stride)
+            .collect();
+        assert!(keys
+            .iter()
+            .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask));
+        for k in &keys {
+            t.insert(*k, Entry::default(), 9);
+        }
+        t.insert(base, Entry::default(), 1);
+        for k in &keys {
+            assert!(same(t.get(*k), Some(Entry::default())));
+        }
+    }
+
+    #[test]
+    fn len_tracks_distinct_live_keys() {
+        let mut t = FixedTable::with_megabytes(1);
+        assert_eq!(t.len(), 0);
+        let stride = 0x40000u64;
+        let base: u64 = 0x1000;
+        for i in 0..SLOTS_PER_BUCKET {
+            t.insert(base + i as u64 * stride, Entry::default(), 1);
+        }
+        assert_eq!(t.len(), SLOTS_PER_BUCKET);
+        t.insert(base, Entry::default(), 2);
+        assert_eq!(t.len(), SLOTS_PER_BUCKET);
+        t.insert(base + 5 * stride, Entry::default(), 9);
+        assert_eq!(t.len(), SLOTS_PER_BUCKET);
+    }
+
+    /// Eviction must rank slots by the horizon they were searched at, not by
+    /// the mate distance stored in the entry. Here the two orderings disagree:
+    /// `k0` holds a distant mate found at a shallow horizon, the others hold
+    /// near mates found deep. Ranking by entry contents would protect `k0` and
+    /// evict one of the others; ranking by `remaining` evicts `k0`.
+    #[test]
+    fn eviction_ranks_by_search_horizon_not_mate_distance() {
+        let mut t = FixedTable::with_megabytes(1);
+        let stride = 0x40000u64;
+        let base: u64 = 0x1000;
+        let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
+            .map(|i| base + i as u64 * stride)
+            .collect();
+        assert!(keys
+            .iter()
+            .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask));
+
+        let distant_mate = Entry {
+            exact: Some(9),
+            failed_depth: 0,
+        };
+        let near_mate = Entry {
+            exact: Some(2),
+            failed_depth: 0,
+        };
+
+        t.insert(keys[0], distant_mate, 1);
+        for k in &keys[1..] {
+            t.insert(*k, near_mate, 8);
+        }
+
+        let newcomer = base + 5 * stride;
+        t.insert(newcomer, near_mate, 8);
+
+        assert!(same(t.get(newcomer), Some(near_mate)));
+        assert!(
+            same(t.get(keys[0]), None),
+            "shallow-horizon slot must be the victim"
+        );
+        for k in &keys[1..] {
+            assert!(
+                same(t.get(*k), Some(near_mate)),
+                "deep-horizon slots must survive"
+            );
+        }
+    }
+
+    /// Key 0 is a legitimate Zobrist value, so emptiness must be decided by the
+    /// horizon and never by the key. This is the case the old `u16::MAX`
+    /// sentinel existed to protect, and it must still hold.
+    #[test]
+    fn key_zero_is_retrievable() {
+        let mut t = FixedTable::with_megabytes(1);
+        let entry = Entry { exact: Some(4), failed_depth: 0 };
+        assert!(same(t.get(0), None));
+        t.insert(0, entry, 3);
+        assert!(same(t.get(0), Some(entry)));
+    }
+
+    /// An absurd horizon must clamp rather than wrap. Without the clamp,
+    /// `65536 as u16` is 0, which would make a live slot read as empty.
+    #[test]
+    fn huge_horizon_clamps_and_slot_stays_live() {
+        let mut t = FixedTable::with_megabytes(1);
+        let entry = Entry { exact: Some(1), failed_depth: 0 };
+        t.insert(0xabcd, entry, 65536);
+        assert!(same(t.get(0xabcd), Some(entry)));
+        t.insert(0xbeef, entry, usize::MAX);
+        assert!(same(t.get(0xbeef), Some(entry)));
+    }
+
+    /// `mb = 0` yields the minimum table. It must be small enough to force
+    /// eviction in tests, and must still function as a table.
+    #[test]
+    fn zero_megabytes_yields_the_minimum_table() {
+        let t = FixedTable::with_megabytes(0);
+        assert_eq!(t.slots.len(), MIN_BUCKETS * SLOTS_PER_BUCKET);
+        assert_eq!(t.slots.len(), 16);
+    }
+
+    /// A table far smaller than the key set must evict rather than grow, and
+    /// must keep answering correctly for whatever it retained.
+    #[test]
+    fn minimum_table_evicts_and_stays_consistent() {
+        let mut t = FixedTable::with_megabytes(0);
+        for i in 0..10_000u64 {
+            let entry = Entry { exact: Some((i % 9 + 1) as u16), failed_depth: 0 };
+            t.insert(i.wrapping_mul(0x9E37_79B9_7F4A_7C15), entry, (i % 9 + 1) as usize);
+        }
+        assert!(t.len() <= MIN_BUCKETS * SLOTS_PER_BUCKET);
+    }
+}

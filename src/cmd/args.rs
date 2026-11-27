@@ -28,6 +28,7 @@ pub(crate) struct FenOptions {
     pub(crate) no_progress: bool,
     pub(crate) stats: bool,
     pub(crate) min_cache_horizon: usize,
+    pub(crate) memo_mb: Option<usize>,
 }
 
 pub(crate) struct EpdOptions {
@@ -39,7 +40,7 @@ pub(crate) struct EpdOptions {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N]"
     );
     eprintln!("       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]");
     std::process::exit(2);
@@ -67,6 +68,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut no_progress = false;
     let mut stats = false;
     let mut min_cache_horizon: Option<usize> = None;
+    let mut memo_mb: Option<usize> = None;
     let mut epd_file: Option<String> = None;
     let mut max_mate: Option<i32> = None;
     let mut limit: Option<usize> = None;
@@ -149,6 +151,19 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                         .map_err(|_| format!("invalid --min-cache-horizon: {}", value))?,
                 );
             }
+            "--memo-mb" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing value for --memo-mb".to_string())?;
+                if epd_file.is_some() {
+                    return Err("--memo-mb belongs to --fen mode, not --epd mode".to_string());
+                }
+                memo_mb = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("invalid --memo-mb: {}", value))?,
+                );
+            }
             "--epd" => {
                 let value = args
                     .next()
@@ -206,6 +221,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 no_progress,
                 stats,
                 min_cache_horizon: min_cache_horizon.unwrap_or(1),
+                memo_mb,
             };
             run_fen_mode(&opts);
         })),

@@ -67,7 +67,7 @@ pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
     writeln!(out, "[SetUp \"1\"]")?;
     writeln!(out, "[Result \"*\"]")?;
     writeln!(out)?;
-    let mut cache = Memo::default();
+    let mut cache = pos.memo_for();
     if let Some(root_distance) = pos.search_distance(&mut cache) {
         write_pgn_tree(pos, out, &pos.board, 0, root_distance, &mut cache)?;
         write!(out, " ")?;

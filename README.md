@@ -49,7 +49,7 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N]
 cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
 ```
 
@@ -104,6 +104,15 @@ Raising it trades recomputation for memory: shallow-horizon nodes dominate the
 table's entry count but are the cheapest to re-search. Skipping an insert never
 changes the answer, only the time taken, so any value is correct; the right one
 depends on the position. It is only available in `--fen` mode.
+
+`--memo-mb N` switches the transposition table from the default unbounded hash
+map to a fixed-size table of `N` megabytes. The table is allocated once as a
+power-of-two number of 64-byte buckets and never grows; when a bucket is full
+the shallowest entry is evicted. Memory is bounded by the allocation regardless
+of position complexity, making it the lever for dense positions that would
+otherwise exhaust RAM. The answer is unchanged by the table size — a smaller
+table simply recomputes more — so any value is correct. It is only available in
+`--fen` mode.
 
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be
