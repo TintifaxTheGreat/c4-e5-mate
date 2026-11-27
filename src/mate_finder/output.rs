@@ -9,7 +9,7 @@
 
 use crate::mate_finder::graph::SolutionGraph;
 use crate::mate_finder::memo::Memo;
-use crate::mate_finder::position::Position;
+use crate::mate_finder::position::{Position, UNTRACKED_PLY};
 use crate::mate_finder::types::{ChessLines, ChessMoves};
 use cozy_chess::util::display_san_move;
 #[cfg(test)]
@@ -110,7 +110,7 @@ fn write_pgn_tree<W: Write>(
 
     let mut kept: Vec<(String, Board, usize)> = Vec::new();
     for (san, child, _mv) in children {
-        let child_value = pos.eval_node(&child, !is_alpha, to_mate - 1, cache);
+        let child_value = pos.eval_node(&child, !is_alpha, to_mate - 1, cache, UNTRACKED_PLY);
         let Some(child_value) = child_value else {
             continue;
         };

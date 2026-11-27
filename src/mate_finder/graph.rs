@@ -1,6 +1,6 @@
 use super::checks::check_masks;
 use super::memo::{IdentityHasher, Memo};
-use super::position::Position;
+use super::position::{Position, UNTRACKED_PLY};
 use cozy_chess::{Board, GameStatus, Move};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -100,11 +100,16 @@ impl Position {
             for mv in moves {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
+                if is_alpha && self.forced && child.checkers().is_empty() {
+                    continue;
+                }
                 let child_value = cache
                     .get(child.hash())
                     .and_then(|entry| entry.exact)
                     .map(|exact| exact as usize)
-                    .or_else(|| self.eval_node(&child, !is_alpha, distance - 1, cache));
+                    .or_else(|| {
+                        self.eval_node(&child, !is_alpha, distance - 1, cache, UNTRACKED_PLY)
+                    });
                 let Some(child_value) = child_value else {
                     continue;
                 };

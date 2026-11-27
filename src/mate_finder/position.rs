@@ -6,9 +6,26 @@ use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{Board, GameStatus, Move};
 use std::cell::Cell;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const HORIZON_BUCKETS: usize = 64;
+
+/// Ply passed by callers outside the progress-reporting search, chosen so that
+/// it can never fall inside the tracked range however deep the recursion goes,
+/// and so that adding the search depth to it cannot overflow.
+pub(crate) const UNTRACKED_PLY: usize = usize::MAX / 2;
+
+/// How often the node counter is published for cross-thread readers. A power
+/// of two so the check is a mask rather than a division. At a few million
+/// nodes per second this publishes often enough to look continuous.
+const NODE_PUBLISH_INTERVAL: u64 = 65_536;
+
+/// How many plies below the root report move-by-move progress. Two gives the
+/// bar roughly a few hundred steps instead of a few dozen, which matters
+/// because a single root move can hold most of a depth's work.
+const PROGRESS_PLIES: usize = 6;
 
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
@@ -66,6 +83,17 @@ pub struct Position {
     inserts: Cell<u64>,
     insert_skips: Cell<u64>,
     nodes: Cell<u64>,
+    /// Mirrors the `nodes` counter for readers on other threads. Published
+    /// every `NODE_PUBLISH_INTERVAL` nodes rather than on every node, because
+    /// an atomic read-modify-write in the hot path would cost real time at
+    /// the scale of this search. The value therefore lags the true count by
+    /// at most the publish interval, and is exact at each depth boundary.
+    published_nodes: Arc<AtomicU64>,
+    /// Moves finished and moves in total, per tracked ply. The only bounded
+    /// progress measure the search has: a move list's length is known once
+    /// generated, while the cost of any single move is not.
+    published_done: [Arc<AtomicU64>; PROGRESS_PLIES],
+    published_total: [Arc<AtomicU64>; PROGRESS_PLIES],
     peak_entries: Cell<u64>,
     horizon_inserts: [Cell<u64>; HORIZON_BUCKETS],
     /// Nodes whose remaining horizon is below this value are not memoised.
@@ -100,6 +128,8 @@ impl Position {
     fn with_board(board: Board, max_ply: usize) -> Self {
         Self {
             max_ply,
+            published_done: std::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
+            published_total: std::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
             board,
             probes: Cell::new(0),
             exact_hits: Cell::new(0),
@@ -108,6 +138,7 @@ impl Position {
             inserts: Cell::new(0),
             insert_skips: Cell::new(0),
             nodes: Cell::new(0),
+            published_nodes: Arc::new(AtomicU64::new(0)),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
             min_cache_horizon: 1,
@@ -143,9 +174,10 @@ impl Position {
     /// mating side must be a check, while the defender remains free to play
     /// any legal move.
     ///
-    /// The result is the shortest such mate, so it is always at least as long
-    /// as the ordinary forced-mate distance; a position whose optimal mate
-    /// needs a quiet move by the mating side has no forced mate at all. The
+    /// When an all-checks mate exists, the result is the shortest such mate
+    /// and is at least as long as the ordinary forced-mate distance; when no
+    /// such mate exists, the result is `None`. A position whose optimal mate
+    /// needs a quiet move by the mating side falls into the latter case. The
     /// memo holds only forced distances, so a `Position` in this mode must not
     /// share its table with one in the other.
     pub fn with_forced(mut self) -> Self {
@@ -186,6 +218,80 @@ impl Position {
         }
     }
 
+    /// Applies `f` to every move the mating side may consider at this node.
+    ///
+    /// Extracted so the root can be counted and then evaluated through one
+    /// implementation: a denominator derived from different generation rules
+    /// than the numerator would drift, and in `forced` mode the two differ.
+    fn for_each_alpha_move(&self, board: &Board, remaining: usize, mut f: impl FnMut(Move)) {
+        if remaining == 1 || self.forced {
+            #[cfg(debug_assertions)]
+            validate_check_gen(board);
+            let masks = check_masks(board);
+            board.generate_moves_for(masks.sources, |moves| {
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= masks.dests;
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+        } else {
+            board.generate_moves(|moves| {
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+        }
+    }
+
+    /// Publishes progress at `ply` and invalidates all deeper levels.
+    ///
+    /// A shallower node advancing means the deeper node's move list is no
+    /// longer the active frontier, so its totals are cleared to stop the
+    /// display interpolating against a subtree that has been left behind.
+    fn publish_progress(&self, ply: usize, done: u64, total: u64) {
+        self.published_done[ply].store(done, Ordering::Relaxed);
+        self.published_total[ply].store(total, Ordering::Relaxed);
+        for deeper in (ply + 1)..PROGRESS_PLIES {
+            self.published_total[deeper].store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Handles to the per-ply progress counters, readable from another thread.
+    pub fn progress_counters(&self) -> Vec<(Arc<AtomicU64>, Arc<AtomicU64>)> {
+        (0..PROGRESS_PLIES)
+            .map(|p| {
+                (
+                    Arc::clone(&self.published_done[p]),
+                    Arc::clone(&self.published_total[p]),
+                )
+            })
+            .collect()
+    }
+
+    /// The root-level pair, for callers that only want the coarse measure.
+    pub fn root_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (
+            Arc::clone(&self.published_done[0]),
+            Arc::clone(&self.published_total[0]),
+        )
+    }
+
+    /// A handle to the live node counter, readable from another thread.
+    ///
+    /// The value lags the true count by up to `NODE_PUBLISH_INTERVAL` nodes
+    /// and is exact at every depth boundary.
+    pub fn node_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.published_nodes)
+    }
+
     /// Evaluate a position to get its forced-mate distance in plies.
     ///
     /// `remaining` is the search horizon: the number of plies still available.
@@ -223,23 +329,35 @@ impl Position {
     /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
     /// defender is not mated, so it is not a solution.
     ///
-    /// In forced mode an alpha node considers only checking moves, filtered
-    /// with the same `check_masks` superset as the final ply: any check the
-    /// side to move can give has its destination in `dests` or its source in
-    /// `sources`, so no mate is lost. A quiet move is simply not part of the
-    /// all-checks search, so the distance returned is the shortest all-checks
-    /// mate rather than the shortest mate.
+    /// In forced mode an alpha node considers only checking moves. The
+    /// `check_masks` superset is used as a cheap prefilter: any check the side
+    /// to move can give has its destination in `dests` or its source in
+    /// `sources`, so no check is missed. Because the superset also admits
+    /// quiet moves, each generated move is additionally tested for actually
+    /// giving check after it is played. The mask alone would be unsound here:
+    /// unlike at the final ply, where a `GameStatus::Won` test filters the
+    /// extras, there is no later test to reject a quiet move. A quiet move is
+    /// simply not part of the all-checks search, so the distance returned is
+    /// the shortest all-checks mate rather than the shortest mate.
     ///
     /// The per-move `board.clone()` is required because `cozy-chess` provides
     /// no `unmake`; `Board` is 104 bytes, so the cost is irreducible in the
     /// hot path.
+    ///
+    /// `ply` is the distance from the root of the current iteration: the
+    /// driver passes 0, recursive calls pass `ply + 1`, and callers outside
+    /// the progress-reporting search pass `UNTRACKED_PLY`.
     pub(crate) fn eval_node(
         &self,
         board: &Board,
         is_alpha: bool,
         remaining: usize,
         cache: &mut Memo,
+        ply: usize,
     ) -> Option<usize> {
+        // Callers outside the progress-reporting search pass `UNTRACKED_PLY`,
+        // so the ply alone decides whether this node reports progress.
+        let tracked = ply < PROGRESS_PLIES;
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
             GameStatus::Drawn => return None,
@@ -250,7 +368,12 @@ impl Position {
             return None;
         }
 
-        self.nodes.set(self.nodes.get() + 1);
+        let nodes = self.nodes.get() + 1;
+        self.nodes.set(nodes);
+        // Relaxed: single writer, monotonic counter, no other state depends on ordering.
+        if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
+            self.published_nodes.store(nodes, Ordering::Relaxed);
+        }
         let key = board.hash();
         self.probes.set(self.probes.get() + 1);
         if let Some(entry) = cache.get(key) {
@@ -272,45 +395,37 @@ impl Position {
 
         let result: Option<usize> = if is_alpha {
             let mut min_d = usize::MAX;
-            let mut evaluate = |mv: Move| {
+            let mut done = 0u64;
+            let evaluate = |mv: Move| {
+                if tracked {
+                    done += 1;
+                    self.published_done[ply].store(done, Ordering::Relaxed);
+                    for deeper in (ply + 1)..PROGRESS_PLIES {
+                        self.published_total[deeper].store(0, Ordering::Relaxed);
+                    }
+                }
                 let mut child = board.clone();
                 child.play_unchecked(mv);
+                if self.forced && child.checkers().is_empty() {
+                    return;
+                }
                 let horizon = if min_d == usize::MAX {
                     remaining - 1
                 } else {
                     min_d.saturating_sub(1)
                 };
-                if let Some(d) = self.eval_node(&child, false, horizon, cache) {
+                if let Some(d) = self.eval_node(&child, false, horizon, cache, ply + 1) {
                     if d < min_d {
                         min_d = d;
                     }
                 }
             };
-            if remaining == 1 || self.forced {
-                #[cfg(debug_assertions)]
-                validate_check_gen(board);
-                let masks = check_masks(board);
-                board.generate_moves_for(masks.sources, |moves| {
-                    for mv in moves {
-                        evaluate(mv);
-                    }
-                    false
-                });
-                board.generate_moves_for(!masks.sources, |mut moves| {
-                    moves.to &= masks.dests;
-                    for mv in moves {
-                        evaluate(mv);
-                    }
-                    false
-                });
-            } else {
-                board.generate_moves(|moves| {
-                    for mv in moves {
-                        evaluate(mv);
-                    }
-                    false
-                });
+            if tracked {
+                let mut total = 0usize;
+                self.for_each_alpha_move(board, remaining, |_| total += 1);
+                self.publish_progress(ply, 0, total as u64);
             }
+            self.for_each_alpha_move(board, remaining, evaluate);
             if min_d == usize::MAX {
                 None
             } else {
@@ -320,12 +435,28 @@ impl Position {
             let mut max_d = 0;
             let mut all_win = true;
             let enemy = board.colors(!board.side_to_move());
+            if tracked {
+                let mut total = 0usize;
+                board.generate_moves(|moves| {
+                    total += moves.len();
+                    false
+                });
+                self.publish_progress(ply, 0, total as u64);
+            }
+            let mut done = 0u64;
             board.generate_moves(|mut moves| {
                 moves.to &= enemy;
                 for mv in moves {
+                    if tracked {
+                        done += 1;
+                        self.published_done[ply].store(done, Ordering::Relaxed);
+                        for deeper in (ply + 1)..PROGRESS_PLIES {
+                            self.published_total[deeper].store(0, Ordering::Relaxed);
+                        }
+                    }
                     let mut child = board.clone();
                     child.play_unchecked(mv);
-                    match self.eval_node(&child, true, remaining - 1, cache) {
+                    match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
                         Some(d) => {
                             if d > max_d {
                                 max_d = d;
@@ -343,9 +474,16 @@ impl Position {
                 board.generate_moves(|mut moves| {
                     moves.to &= !enemy;
                     for mv in moves {
+                        if tracked {
+                            done += 1;
+                            self.published_done[ply].store(done, Ordering::Relaxed);
+                            for deeper in (ply + 1)..PROGRESS_PLIES {
+                                self.published_total[deeper].store(0, Ordering::Relaxed);
+                            }
+                        }
                         let mut child = board.clone();
                         child.play_unchecked(mv);
-                        match self.eval_node(&child, true, remaining - 1, cache) {
+                        match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
                             Some(d) => {
                                 if d > max_d {
                                     max_d = d;
@@ -465,11 +603,13 @@ impl Position {
                 });
             }
             let start = Instant::now();
-            let result = self.eval_node(&self.board, true, d, cache);
+            let result = self.eval_node(&self.board, true, d, cache, 0);
             let live = cache.len() as u64;
             if live > self.peak_entries.get() {
                 self.peak_entries.set(live);
             }
+            self.published_nodes
+                .store(self.nodes.get(), Ordering::Relaxed);
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(ProgressEvent::DepthFinished {
                     depth: d,
@@ -573,13 +713,16 @@ impl Position {
     ) -> Option<(Move, Board, usize)> {
         let mut child = board.clone();
         child.play_unchecked(mv);
+        if is_alpha && self.forced && child.checkers().is_empty() {
+            return None;
+        }
         let memoised = cache
             .get(child.hash())
             .and_then(|entry| entry.exact)
             .map(|exact| exact as usize);
         let value = match memoised {
             Some(v) => Some(v),
-            None => self.eval_node(&child, !is_alpha, distance - 1, cache),
+            None => self.eval_node(&child, !is_alpha, distance - 1, cache, UNTRACKED_PLY),
         }?;
         if is_alpha {
             (value == distance - 1).then_some((mv, child, value))
@@ -620,13 +763,16 @@ impl Position {
         let mut evaluate_root = |mv: Move, cache: &mut FixedTable| {
             let mut child = self.board.clone();
             child.play_unchecked(mv);
+            if self.forced && child.checkers().is_empty() {
+                return;
+            }
             let memoised = cache
                 .get(child.hash())
                 .and_then(|entry| entry.exact)
                 .map(|exact| exact as usize);
             let value = match memoised {
                 Some(v) => Some(v),
-                None => self.eval_node(&child, false, root_distance - 1, cache),
+                None => self.eval_node(&child, false, root_distance - 1, cache, UNTRACKED_PLY),
             };
             if value == Some(root_distance - 1) {
                 best.push(mv);
@@ -909,6 +1055,59 @@ mod tests {
             let mut child = p.board.clone();
             child.play_unchecked(*mv);
             assert!(!child.checkers().is_empty(), "root move {} is not a check", mv);
+        }
+    }
+
+    /// Regression test. `check_masks` returns a deliberate superset of the
+    /// checking moves, and `sources` always includes the mating side's own king,
+    /// so every king move is generated. Before each generated move was tested
+    /// for actually giving check, forced mode reported `mate in 4` here with the
+    /// quiet king move Kf5 among the answers.
+    #[test]
+    fn forced_mode_rejects_quiet_moves_that_the_mask_admits() {
+        let fen = "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1";
+        let ordinary = Position::new(fen.to_string(), 7);
+        assert_eq!(ordinary.mate_distance(), Some(7));
+        let forced = Position::new(fen.to_string(), 7).with_forced();
+        assert_eq!(
+            forced.mate_distance(),
+            None,
+            "the only mates here need a quiet king move, so there is no all-checks mate"
+        );
+    }
+
+    /// Every mating-side move of a forced principal variation must give check,
+    /// and `verify_line` must accept the line the search produced.
+    ///
+    /// The second assertion is the valuable one: `verify_line` implements the
+    /// all-checks rule independently of the search, so agreement between them is
+    /// the real invariant. They disagreed before the per-move check test existed.
+    #[test]
+    fn forced_principal_variations_are_all_checks_and_verify() {
+        let cases = [
+            "4r1rk/5K1b/7R/R7/8/8/8/8 w - - 0 1",
+            "8/4k3/7R/R7/8/8/8/K7 w - - 0 1",
+            "rn1r2k1/1pq2p1p/p2p1bpB/3P4/P3Q3/2PB4/5PPP/2R1R1K1 w - - 0 1",
+        ];
+        for fen in cases {
+            let p = Position::new(fen.to_string(), 5).with_forced();
+            let pv = p
+                .principal_variation()
+                .unwrap_or_else(|| panic!("{fen}: expected a forced mate"));
+            assert!(
+                p.verify_line(&pv),
+                "{fen}: verify_line rejected the search's own principal variation"
+            );
+            let mut board = p.board.clone();
+            for (i, mv) in pv.iter().enumerate() {
+                board.play_unchecked(*mv);
+                if i % 2 == 0 {
+                    assert!(
+                        !board.checkers().is_empty(),
+                        "{fen}: mating-side move {mv} is not a check"
+                    );
+                }
+            }
         }
     }
 }

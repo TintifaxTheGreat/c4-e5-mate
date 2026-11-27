@@ -105,6 +105,8 @@ fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
     let position = build_position(opts);
     let mut progress = progress_for(opts);
+    progress.set_node_counter(position.node_counter());
+    progress.set_progress_counters(position.progress_counters());
 
     let found = position.best_moves_with_progress(|event| match event {
         ProgressEvent::DepthStarted { depth, .. } => progress.depth_started(depth),
@@ -146,6 +148,8 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
     let position = build_position(opts);
 
     let mut progress = progress_for(opts);
+    progress.set_node_counter(position.node_counter());
+    progress.set_progress_counters(position.progress_counters());
 
     position.mate_distance_with_progress(|event| match event {
         ProgressEvent::DepthStarted { depth, .. } => progress.depth_started(depth),

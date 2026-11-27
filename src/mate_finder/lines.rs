@@ -1,6 +1,6 @@
 use super::checks::check_masks;
 use super::memo::Memo;
-use super::position::Position;
+use super::position::{Position, UNTRACKED_PLY};
 use super::types::{ChessLines, ChessMoves};
 use cozy_chess::{Board, GameStatus, Move};
 
@@ -25,7 +25,8 @@ impl Position {
     ///
     /// In forced mode a mating-side move must additionally be a check; a line
     /// whose mating side plays a quiet move is rejected even if it is a
-    /// fastest mate in the ordinary sense.
+    /// fastest mate in the ordinary sense. The search and the solution walkers
+    /// apply the same rule, so verification and enumeration agree.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
         let mut cache = self.memo_for();
         self.verify_line_with(moves, &mut cache)
@@ -57,7 +58,7 @@ impl Position {
                 return false;
             }
             let child_distance = self
-                .eval_node(&board, !is_alpha, remaining, cache)
+                .eval_node(&board, !is_alpha, remaining, cache, UNTRACKED_PLY)
                 .or_else(|| (is_alpha && board.status() == GameStatus::Won).then_some(0));
             let Some(child_distance) = child_distance else {
                 return false;
@@ -171,12 +172,17 @@ impl Position {
             for mv in moves {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
+                if is_alpha && self.forced && child.checkers().is_empty() {
+                    continue;
+                }
 
                 let child_value = cache
                     .get(child.hash())
                     .and_then(|entry| entry.exact)
                     .map(|exact| exact as usize)
-                    .or_else(|| self.eval_node(&child, !is_alpha, to_mate - 1, cache));
+                    .or_else(|| {
+                        self.eval_node(&child, !is_alpha, to_mate - 1, cache, UNTRACKED_PLY)
+                    });
 
                 let Some(child_value) = child_value else {
                     continue;

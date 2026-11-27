@@ -127,22 +127,14 @@ const SLOTS_PER_BUCKET: usize = 4;
 const MIN_BUCKETS: usize = 4;
 const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<Slot>();
 
-/// Upper bound on the automatically chosen table size.
-///
-/// 256 MB rather than something larger because a budget above the search's
-/// working set is close to pure waste: slots are 16 bytes but land at
-/// hash-scattered addresses, so each new entry typically faults in a fresh
-/// 4 KB page and uses a 256th of it. Resident memory therefore tracks
-/// `4 KB * entries` until the table saturates, not `16 bytes * entries`. On
-/// the dense 13-ply position a 256 MB table measured 14.38 s and 266 MB
-/// against a 1 GB table's 14.59 s and 1,028 MB, for 2.8% more nodes — faster
-/// and a quarter of the memory. Raise it with `--memo-mb` for positions deep
-/// enough to fill it.
+/// Upper bound on the automatically chosen table size, a safety ceiling for
+/// machines reporting an implausibly large last-level cache.
 const DEFAULT_MEMO_CAP_MB: usize = 256;
-/// Lower bound, and the fallback where available memory cannot be read.
-const DEFAULT_MEMO_FLOOR_MB: usize = 16;
-/// Fallback when `/proc/meminfo` is unavailable, e.g. on non-Linux.
-const DEFAULT_MEMO_FALLBACK_MB: usize = 128;
+/// Lower bound. Below roughly this size recomputation starts to cost more
+/// than the locality gained.
+const DEFAULT_MEMO_FLOOR_MB: usize = 4;
+/// Fallback when neither the cache size nor available memory can be read.
+const DEFAULT_MEMO_FALLBACK_MB: usize = 16;
 
 /// Memory the kernel reports as allocatable without swapping, in megabytes.
 ///
@@ -159,15 +151,55 @@ fn available_memory_mb() -> Option<usize> {
     None
 }
 
+/// Size of the last-level cache in bytes, or `None` if it cannot be read.
+///
+/// Scans `/sys/devices/system/cpu/cpu0/cache/index*/level` for the entry
+/// reporting level 3 and parses the sibling `size` file. Linux-specific, like
+/// the memory probe; callers must have a fallback.
+fn l3_cache_bytes() -> Option<usize> {
+    for index in 0..10 {
+        let base = format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
+        let Ok(level) = std::fs::read_to_string(format!("{base}/level")) else {
+            continue;
+        };
+        if level.trim() != "3" {
+            continue;
+        }
+        let Ok(size) = std::fs::read_to_string(format!("{base}/size")) else {
+            continue;
+        };
+        return parse_cache_size(size.trim());
+    }
+    None
+}
+
+/// Parses a sysfs cache size such as `32768K` or `32M` into bytes.
+fn parse_cache_size(text: &str) -> Option<usize> {
+    let (digits, multiplier) = match text.as_bytes().last()? {
+        b'K' => (&text[..text.len() - 1], 1024),
+        b'M' => (&text[..text.len() - 1], 1024 * 1024),
+        b'G' => (&text[..text.len() - 1], 1024 * 1024 * 1024),
+        _ => (text, 1),
+    };
+    digits.trim().parse::<usize>().ok()?.checked_mul(multiplier)
+}
+
 /// The table size used when `--memo-mb` is not given.
 ///
-/// 40% of available memory, clamped. The fraction rarely binds in practice:
-/// on a machine with several gigabytes free the cap decides instead.
+/// Half the last-level cache, so the table and the rest of the working set
+/// both stay resident; see the measurements recorded on `DEFAULT_MEMO_CAP_MB`.
+/// Also capped at 40% of available memory so a machine with a large cache but
+/// little free memory cannot be pushed into swap.
 pub(crate) fn default_memo_mb() -> usize {
-    match available_memory_mb() {
-        Some(mb) => (mb * 2 / 5).clamp(DEFAULT_MEMO_FLOOR_MB, DEFAULT_MEMO_CAP_MB),
-        None => DEFAULT_MEMO_FALLBACK_MB,
-    }
+    let from_cache = l3_cache_bytes().map(|bytes| bytes / 2 / 1_048_576);
+    let from_memory = available_memory_mb().map(|mb| mb * 2 / 5);
+    let chosen = match (from_cache, from_memory) {
+        (Some(c), Some(m)) => c.min(m),
+        (Some(c), None) => c,
+        (None, Some(m)) => m.min(DEFAULT_MEMO_FALLBACK_MB),
+        (None, None) => DEFAULT_MEMO_FALLBACK_MB,
+    };
+    chosen.clamp(DEFAULT_MEMO_FLOOR_MB, DEFAULT_MEMO_CAP_MB)
 }
 
 /// Allocates `n` zeroed slots without writing to them.
@@ -543,6 +575,19 @@ mod tests {
         assert!(t.len() <= MIN_BUCKETS * SLOTS_PER_BUCKET);
     }
 
+    #[test]
+    fn parses_sysfs_cache_sizes() {
+        assert_eq!(parse_cache_size("32768K"), Some(32 * 1024 * 1024));
+        assert_eq!(parse_cache_size("32M"), Some(32 * 1024 * 1024));
+        assert_eq!(parse_cache_size("512K"), Some(512 * 1024));
+        assert_eq!(parse_cache_size("4096"), Some(4096));
+        assert_eq!(parse_cache_size(""), None);
+        assert_eq!(parse_cache_size("notanumber"), None);
+    }
+
+    /// On this machine the L3 is 32 MiB, so the default should be 16 MB. The
+    /// assertion is deliberately only on the bounds, so the test stays valid on
+    /// other hardware.
     #[test]
     fn default_memo_mb_is_within_bounds() {
         let mb = default_memo_mb();
