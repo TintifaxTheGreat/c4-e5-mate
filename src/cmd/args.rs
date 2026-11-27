@@ -30,6 +30,7 @@ pub(crate) struct FenOptions {
     pub(crate) min_cache_horizon: usize,
     pub(crate) memo_mb: Option<usize>,
     pub(crate) forced: bool,
+    pub(crate) profile_root: bool,
 }
 
 pub(crate) struct EpdOptions {
@@ -41,7 +42,7 @@ pub(crate) struct EpdOptions {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced] [--profile-root]"
     );
     eprintln!("       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]");
     std::process::exit(2);
@@ -71,6 +72,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut min_cache_horizon: Option<usize> = None;
     let mut memo_mb: Option<usize> = None;
     let mut forced = false;
+    let mut profile_root = false;
     let mut epd_file: Option<String> = None;
     let mut max_mate: Option<i32> = None;
     let mut limit: Option<usize> = None;
@@ -172,6 +174,14 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 }
                 forced = true;
             }
+            "--profile-root" => {
+                if epd_file.is_some() {
+                    return Err(
+                        "--profile-root belongs to --fen mode, not --epd mode".to_string(),
+                    );
+                }
+                profile_root = true;
+            }
             "--epd" => {
                 let value = args
                     .next()
@@ -231,6 +241,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 min_cache_horizon: min_cache_horizon.unwrap_or(1),
                 memo_mb,
                 forced,
+                profile_root,
             };
             run_fen_mode(&opts);
         })),

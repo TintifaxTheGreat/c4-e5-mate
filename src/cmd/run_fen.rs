@@ -53,8 +53,13 @@ fn build_position(opts: &FenOptions) -> Position {
         Some(mb) => position.with_memo_mb(mb),
         None => position,
     };
-    if opts.forced {
+    let position = if opts.forced {
         position.with_forced()
+    } else {
+        position
+    };
+    if opts.profile_root {
+        position.with_profile_root()
     } else {
         position
     }
@@ -95,6 +100,40 @@ fn print_stats(position: &Position) {
     }
 }
 
+/// Prints the per-root-move cost distribution for the deepest depth searched.
+///
+/// The share column is what matters: if one move dominates, splitting the root
+/// across threads cannot help, because the other threads run out of work while
+/// that subtree is still being proven.
+fn print_root_profile(position: &Position) {
+    let mut profile = position.root_profile();
+    if profile.is_empty() {
+        eprintln!("root profile: no data");
+        return;
+    }
+    let total: f64 = profile.iter().map(|(_, d)| d.as_secs_f64()).sum();
+    profile.sort_by_key(|a| std::cmp::Reverse(a.1));
+    eprintln!(
+        "root profile: {} moves, {:.3} s total",
+        profile.len(),
+        total
+    );
+    for (i, (mv, d)) in profile.iter().enumerate() {
+        let share = if total > 0.0 {
+            100.0 * d.as_secs_f64() / total
+        } else {
+            0.0
+        };
+        eprintln!(
+            "  {:>2}. {:<8} {:>9.3} s  {:>5.1}%",
+            i + 1,
+            mv.to_string(),
+            d.as_secs_f64(),
+            share
+        );
+    }
+}
+
 /// Reports the forced-mate distance once, then every root move that achieves
 /// it, one per line in standard algebraic notation.
 ///
@@ -117,6 +156,9 @@ fn run_best_mode(opts: &FenOptions) {
 
     if opts.stats {
         print_stats(&position);
+    }
+    if opts.profile_root {
+        print_root_profile(&position);
     }
 
     let (mut out, _label) = open_destination(&destination);
@@ -160,6 +202,9 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
 
     if opts.stats {
         print_stats(&position);
+    }
+    if opts.profile_root {
+        print_root_profile(&position);
     }
 
     let (mut out, label) = open_destination(&destination);

@@ -104,6 +104,13 @@ pub struct Position {
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
     pub(crate) forced: bool,
+    /// Wall time spent in each root move during the last depth searched,
+    /// recorded only when [`Position::profile_root`] is set.
+    root_profile: std::cell::RefCell<Vec<(Move, Duration)>>,
+    /// Whether to record per-root-move wall times. Off by default; the timing
+    /// calls sit in the move loop at ply 0 only, so the overhead is a few
+    /// dozen `Instant::now` calls per depth.
+    profile_root: bool,
 }
 
 impl Position {
@@ -144,6 +151,8 @@ impl Position {
             min_cache_horizon: 1,
             memo_mb: None,
             forced: false,
+            root_profile: std::cell::RefCell::new(Vec::new()),
+            profile_root: false,
         }
     }
 
@@ -185,6 +194,18 @@ impl Position {
         self
     }
 
+    /// Enables per-root-move timing, readable afterwards with [`Position::root_profile`].
+    pub fn with_profile_root(mut self) -> Self {
+        self.profile_root = true;
+        self
+    }
+
+    /// The per-root-move wall times recorded for the last depth searched, in
+    /// generation order. Empty unless profiling was enabled.
+    pub fn root_profile(&self) -> Vec<(Move, Duration)> {
+        self.root_profile.borrow().clone()
+    }
+
     /// Returns the memo to use for a search, falling back to a default-sized
     /// fixed table when no size has been configured.
     pub(crate) fn memo_for(&self) -> FixedTable {
@@ -218,16 +239,30 @@ impl Position {
         }
     }
 
-    /// Applies `f` to every move the mating side may consider at this node.
+    /// Visits every legal move for the side to move, checks first.
     ///
-    /// Extracted so the root can be counted and then evaluated through one
-    /// implementation: a denominator derived from different generation rules
-    /// than the numerator would drift, and in `forced` mode the two differ.
+    /// When `remaining == 1` or `forced` is set the visit is restricted to the
+    /// check superset, because only a check can complete a mate at the final
+    /// ply and `forced` mode allows no quiet moves at all. Otherwise the visit
+    /// is a full enumeration in four ordered tiers: pieces whose source is in
+    /// `masks.sources` first, then pieces outside `sources` whose destination
+    /// is in `masks.dests`, then those whose destination holds an enemy piece,
+    /// then the rest. A superset is acceptable for ordering because nothing is
+    /// excluded, so the soundness argument that makes a superset mandatory for
+    /// filtering does not apply here. The capture tier is a weaker heuristic
+    /// than the check tier because alpha nodes have no cutoff, so it is
+    /// justified by measurement rather than by argument.
+    ///
+    /// Every legal move is emitted exactly once: pieces in `sources` are
+    /// consumed by pass 1 and excluded from the rest, while the other pieces
+    /// have their destinations partitioned three ways — `dests`, then
+    /// `enemy & !dests`, then `!enemy & !dests`. Those three are disjoint and
+    /// their union is everything.
     fn for_each_alpha_move(&self, board: &Board, remaining: usize, mut f: impl FnMut(Move)) {
+        let masks = check_masks(board);
         if remaining == 1 || self.forced {
             #[cfg(debug_assertions)]
             validate_check_gen(board);
-            let masks = check_masks(board);
             board.generate_moves_for(masks.sources, |moves| {
                 for mv in moves {
                     f(mv);
@@ -242,7 +277,21 @@ impl Position {
                 false
             });
         } else {
-            board.generate_moves(|moves| {
+            board.generate_moves_for(masks.sources, |moves| {
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= masks.dests;
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= !masks.dests;
                 for mv in moves {
                     f(mv);
                 }
@@ -406,7 +455,13 @@ impl Position {
                 } else {
                     min_d.saturating_sub(1)
                 };
-                if let Some(d) = self.eval_node(&child, false, horizon, cache, ply + 1) {
+                let timed = self.profile_root && ply == 0;
+                let started = timed.then(Instant::now);
+                let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
+                if let Some(t) = started {
+                    self.root_profile.borrow_mut().push((mv, t.elapsed()));
+                }
+                if let Some(d) = outcome {
                     if d < min_d {
                         min_d = d;
                     }
@@ -595,6 +650,9 @@ impl Position {
                 });
             }
             let start = Instant::now();
+            if self.profile_root {
+                self.root_profile.borrow_mut().clear();
+            }
             let result = self.eval_node(&self.board, true, d, cache, 0);
             let live = cache.len() as u64;
             if live > self.peak_entries.get() {
