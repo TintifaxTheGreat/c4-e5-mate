@@ -276,14 +276,6 @@ impl Position {
             .collect()
     }
 
-    /// The root-level pair, for callers that only want the coarse measure.
-    pub fn root_counters(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
-        (
-            Arc::clone(&self.published_done[0]),
-            Arc::clone(&self.published_total[0]),
-        )
-    }
-
     /// A handle to the live node counter, readable from another thread.
     ///
     /// The value lags the true count by up to `NODE_PUBLISH_INTERVAL` nodes

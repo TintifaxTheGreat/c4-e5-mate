@@ -422,7 +422,7 @@ fn residual_ok(completed: &[(usize, Duration)]) -> bool {
         return true;
     }
     let ratio = last_dur.as_secs_f64() / predicted;
-    ratio <= RESIDUAL_TOLERANCE && ratio >= 1.0 / RESIDUAL_TOLERANCE
+    (1.0 / RESIDUAL_TOLERANCE..=RESIDUAL_TOLERANCE).contains(&ratio)
 }
 
 fn estimate_of(completed: &[(usize, Duration)], max_ply: usize) -> Option<Estimate> {

@@ -49,7 +49,7 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced]
 cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
 ```
 
@@ -81,38 +81,114 @@ DAG as Graphviz input).
 to standard error whenever standard output is carrying the solution, so piping
 stays clean.
 
+### `--forced`: all-checks mates
+
+`--forced` restricts the mating side to **checking moves only**; the defender
+still plays anything legal. The result is the shortest mate in which every
+mating-side move gives check.
+
+This is a different question, not a faster search, and the answer can be
+different in kind. If the fastest mate needs a quiet move, there is no
+all-checks mate at all:
+
+```console
+$ cargo run --release -- --fen "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1" --max-ply 7
+mate in 4
+Qd5
+Kf5
+
+$ cargo run --release -- --fen "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1" --max-ply 7 --forced
+no forced mate within 7 plies
+```
+
+`Kf5` is a quiet king move, so it cannot appear in an all-checks line, and here
+every mate needs one. When an all-checks mate does exist it is at least as long
+as the ordinary forced mate, since restricting your own options can never
+shorten one.
+
+### Progress reporting
+
 When stderr is a terminal, a progress bar is drawn in place while the search
-runs. It starts as a spinner until two depths have completed, then shows the
-current depth, an estimated percentage (from the growth ratio between completed
-depths), and an estimate of the time remaining. If the run outlasts that
-estimate, the bar stops asserting a completion figure: it switches to an
-animated indeterminate display showing the depth, the real elapsed time, and
-`(estimate exceeded)`, because a percentage that sits at 99% while most of the
-work remains is worse than no number at all. When stderr is not a terminal, no
-bar is drawn and output stays clean. `--no-progress` suppresses the bar even on
-a terminal.
+runs:
+
+```
+Finding mate positions  ━━━━━━━━━━━━━━━━━─────────────  depth 31/31  elapsed 16.5 s  68.5M nodes  4.2M/s
+```
+
+Every field is a measurement. The bar **never shows a percentage or an estimated
+time remaining**, and that is deliberate rather than an omission. Cost per depth
+grows by a factor that itself grows — on one measured position the last four
+depths cost 1.5x, 2.8x, 11.5x then 36x the one before — so the final depth was
+**97% of the entire runtime**. No extrapolation from completed depths can
+anticipate that, and a bar pinned at 99% for most of a run is worse than no
+number at all.
+
+What the fill does show is progress through the move lists at the root and one
+ply below it, with each depth weighted by the observed growth so the final depth
+owns most of the width. It advances left to right exactly once and never
+reverses. On positions whose proof is concentrated in a single line it will
+park — the node counter is then the signal that work is ongoing. That is an
+honest picture: if one subtree is nearly the whole problem, a smoothly advancing
+bar would be lying about where the work is.
+
+When stderr is not a terminal, no bar is drawn and output stays clean.
+`--no-progress` suppresses the bar even on a terminal.
 
 `--stats` prints a single line to stderr after the search completes, reporting
 nodes evaluated, cache probes, hits on `exact`, hits on `failed_depth`, misses,
-inserts, insert-skips, and peak entry count. It is only available in `--fen`
-mode.
+inserts, insert-skips, peak entry count, the table budget in megabytes, and peak
+resident memory in megabytes. It is only available in `--fen` mode.
 
-`--min-cache-horizon N` is a **tuning knob** for the transposition table. It
-skips memoising any node whose remaining search horizon is below `N` plies. The
-default of `1` inserts every non-terminal node, which is today's behaviour.
-Raising it trades recomputation for memory: shallow-horizon nodes dominate the
-table's entry count but are the cheapest to re-search. Skipping an insert never
-changes the answer, only the time taken, so any value is correct; the right one
-depends on the position. It is only available in `--fen` mode.
+`table_mb` is a **budget, not consumption**. The table is allocated with zeroed
+pages that fault in lazily, so a shallow search reports a 16 MB budget beside a
+6 MB peak. Compare `table_mb` against `peak_rss_mb` to see how much of the
+budget a position actually touched.
 
-`--memo-mb N` switches the transposition table from the default unbounded hash
-map to a fixed-size table of `N` megabytes. The table is allocated once as a
-power-of-two number of 64-byte buckets and never grows; when a bucket is full
-the shallowest entry is evicted. Memory is bounded by the allocation regardless
-of position complexity, making it the lever for dense positions that would
-otherwise exhaust RAM. The answer is unchanged by the table size — a smaller
-table simply recomputes more — so any value is correct. It is only available in
-`--fen` mode.
+### `--memo-mb`: the transposition table
+
+The table is a fixed-size, 4-way bucketed array, allocated once and never
+grown; when a bucket is full the entry searched at the shallowest horizon is
+evicted. **Memory is therefore bounded by the allocation regardless of position
+complexity**, and the answer never depends on the table size — a smaller table
+simply recomputes more.
+
+The default is **half the L3 cache size** (read from sysfs), clamped to 4–256 MB
+and additionally capped at 40% of available memory. On a machine with 32 MiB of
+L3 that is 16 MB. The target is cache residency rather than capacity: this
+search is memory-latency-bound, so a table that fits in L3 makes every probe an
+L3 hit, and a bigger table costs **both** memory and time.
+
+That is worth stating plainly because it inverts the usual expectation. A
+larger table always does less *work* and more often takes *longer*:
+
+| position | 4 MB | **16 MB (default)** | 64 MB | 256 MB |
+|---|---|---|---|---|
+| sparse K+R, 15 plies | 0.08 s / 8 MB | **0.09 s / 20 MB** | 0.14 s / 68 MB | 0.27 s / 206 MB |
+| dense middlegame, 11 plies | 0.38 s / 8 MB | **0.42 s / 20 MB** | 0.44 s / 68 MB | 0.60 s / 260 MB |
+| dense middlegame, 13 plies | 13.01 s / 9 MB | **12.76 s / 21 MB** | 13.67 s / 69 MB | 13.73 s / 261 MB |
+
+Medians of three runs. At 13 plies the 256 MB table searches 51.4M nodes against
+the 16 MB table's 61.9M — 17% less work for 8% more time and twelve times the
+memory. **Leave the default alone unless you have measured a gain on your own
+position.**
+
+Two details that otherwise look like bugs:
+
+- The size **rounds down to a power-of-two bucket count**, so `--memo-mb 48`
+  allocates exactly 32 MB.
+- `--memo-mb 0` yields the minimum 16-slot table. That exists to force eviction
+  on nearly every insert, and the cross-check sweep uses it to prove eviction
+  cannot change an answer.
+
+It is only available in `--fen` mode.
+
+`--min-cache-horizon N` is a **legacy tuning knob**, kept for experimentation.
+It skips memoising any node whose remaining search horizon is below `N` plies,
+trading recomputation for memory. It was useful when the table was unbounded and
+a dense 13-ply search peaked above 3 GB; with a bounded table defaulting to
+16 MB there is little left for it to save. The default of `1` inserts every
+non-terminal node. Skipping an insert never changes the answer, only the time
+taken, so any value is correct. It is only available in `--fen` mode.
 
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be
