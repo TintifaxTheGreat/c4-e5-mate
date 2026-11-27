@@ -25,7 +25,7 @@ const NODE_PUBLISH_INTERVAL: u64 = 65_536;
 /// How many plies below the root report move-by-move progress. Two gives the
 /// bar roughly a few hundred steps instead of a few dozen, which matters
 /// because a single root move can hold most of a depth's work.
-const PROGRESS_PLIES: usize = 6;
+const PROGRESS_PLIES: usize = 2;
 
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
