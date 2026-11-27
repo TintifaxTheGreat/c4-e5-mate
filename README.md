@@ -49,7 +49,7 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--no-check-gen]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced]
 cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
 ```
 
@@ -81,73 +81,169 @@ DAG as Graphviz input).
 to standard error whenever standard output is carrying the solution, so piping
 stays clean.
 
+### `--forced`: all-checks mates
+
+`--forced` restricts the mating side to **checking moves only**; the defender
+still plays anything legal. The result is the shortest mate in which every
+mating-side move gives check.
+
+This is a different question, not a faster search, and the answer can be
+different in kind. If the fastest mate needs a quiet move, there is no
+all-checks mate at all:
+
+```console
+$ cargo run --release -- --fen "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1" --max-ply 7
+mate in 4
+Qd5
+Kf5
+
+$ cargo run --release -- --fen "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1" --max-ply 7 --forced
+no forced mate within 7 plies
+```
+
+`Kf5` is a quiet king move, so it cannot appear in an all-checks line, and here
+every mate needs one. When an all-checks mate does exist it is at least as long
+as the ordinary forced mate, since restricting your own options can never
+shorten one.
+
+### Progress reporting
+
 When stderr is a terminal, a progress bar is drawn in place while the search
-runs. It starts as a spinner until two depths have completed, then shows the
-current depth, an estimated percentage (from the growth ratio between completed
-depths), and an estimate of the time remaining. If the run outlasts that
-estimate, the bar stops asserting a completion figure: it switches to an
-animated indeterminate display showing the depth, the real elapsed time, and
-`(estimate exceeded)`, because a percentage that sits at 99% while most of the
-work remains is worse than no number at all. When stderr is not a terminal, no
-bar is drawn and output stays clean. `--no-progress` suppresses the bar even on
-a terminal.
+runs:
+
+```
+Finding mate positions  ━━━━━━━━━━━━━━━━━─────────────  depth 31/31  elapsed 16.5 s  68.5M nodes  4.2M/s
+```
+
+Every field is a measurement. The bar **never shows a percentage or an estimated
+time remaining**, and that is deliberate rather than an omission. Cost per depth
+grows by a factor that itself grows — on one measured position the last four
+depths cost 1.5x, 2.8x, 11.5x then 36x the one before — so the final depth was
+**97% of the entire runtime**. No extrapolation from completed depths can
+anticipate that, and a bar pinned at 99% for most of a run is worse than no
+number at all.
+
+What the fill does show is progress through the move lists at the root and one
+ply below it, with each depth weighted by the observed growth so the final depth
+owns most of the width. It advances left to right exactly once and never
+reverses. On positions whose proof is concentrated in a single line it will
+park — the node counter is then the signal that work is ongoing. That is an
+honest picture: if one subtree is nearly the whole problem, a smoothly advancing
+bar would be lying about where the work is.
+
+When stderr is not a terminal, no bar is drawn and output stays clean.
+`--no-progress` suppresses the bar even on a terminal.
 
 `--stats` prints a single line to stderr after the search completes, reporting
 nodes evaluated, cache probes, hits on `exact`, hits on `failed_depth`, misses,
-inserts, insert-skips, and peak entry count. It is only available in `--fen`
-mode.
+inserts, insert-skips, peak entry count, the table budget in megabytes, and peak
+resident memory in megabytes. It is only available in `--fen` mode.
 
-`--min-cache-horizon N` is a **tuning knob** for the transposition table. It
-skips memoising any node whose remaining search horizon is below `N` plies. The
-default of `1` inserts every non-terminal node, which is today's behaviour.
-Raising it trades recomputation for memory: shallow-horizon nodes dominate the
-table's entry count but are the cheapest to re-search. Skipping an insert never
-changes the answer, only the time taken, so any value is correct; the right one
-depends on the position. It is only available in `--fen` mode.
+`table_mb` is a **budget, not consumption**. The table is allocated with zeroed
+pages that fault in lazily, so a shallow search reports a 16 MB budget beside a
+6 MB peak. Compare `table_mb` against `peak_rss_mb` to see how much of the
+budget a position actually touched.
+
+### `--memo-mb`: the transposition table
+
+The table is a fixed-size, 4-way bucketed array, allocated once and never
+grown; when a bucket is full the entry searched at the shallowest horizon is
+evicted. **Memory is therefore bounded by the allocation regardless of position
+complexity**, and the answer never depends on the table size — a smaller table
+simply recomputes more.
+
+The default is **half the L3 cache size** (read from sysfs), clamped to 4–256 MB
+and additionally capped at 40% of available memory. On a machine with 32 MiB of
+L3 that is 16 MB. The target is cache residency rather than capacity: this
+search is memory-latency-bound, so a table that fits in L3 makes every probe an
+L3 hit, and a bigger table costs **both** memory and time.
+
+That is worth stating plainly because it inverts the usual expectation. A
+larger table always does less *work* and more often takes *longer*:
+
+| position | 4 MB | **16 MB (default)** | 64 MB | 256 MB |
+|---|---|---|---|---|
+| sparse K+R, 15 plies | 0.08 s / 8 MB | **0.09 s / 20 MB** | 0.14 s / 68 MB | 0.27 s / 206 MB |
+| dense middlegame, 11 plies | 0.38 s / 8 MB | **0.42 s / 20 MB** | 0.44 s / 68 MB | 0.60 s / 260 MB |
+| dense middlegame, 13 plies | 13.01 s / 9 MB | **12.76 s / 21 MB** | 13.67 s / 69 MB | 13.73 s / 261 MB |
+
+Medians of three runs. At 13 plies the 256 MB table searches 51.4M nodes against
+the 16 MB table's 61.9M — 17% less work for 8% more time and twelve times the
+memory. **Leave the default alone unless you have measured a gain on your own
+position.**
+
+Two details that otherwise look like bugs:
+
+- The size **rounds down to a power-of-two bucket count**, so `--memo-mb 48`
+  allocates exactly 32 MB.
+- `--memo-mb 0` yields the minimum 16-slot table. That exists to force eviction
+  on nearly every insert, and the cross-check sweep uses it to prove eviction
+  cannot change an answer.
+
+It is only available in `--fen` mode.
+
+`--min-cache-horizon N` is a **legacy tuning knob**, kept for experimentation.
+It skips memoising any node whose remaining search horizon is below `N` plies,
+trading recomputation for memory. It was useful when the table was unbounded and
+a dense 13-ply search peaked above 3 GB; with a bounded table defaulting to
+16 MB there is little left for it to save. The default of `1` inserts every
+non-terminal node. Skipping an insert never changes the answer, only the time
+taken, so any value is correct. It is only available in `--fen` mode.
 
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be
 the mating move. The generated set is a superset of the genuine checking moves,
-so the answer is unchanged — it is faster, not different. This is on by
-default. `--no-check-gen` disables it; doing so only changes speed, never the
-answer. It is only available in `--fen` mode.
+so the answer is unchanged — it is faster, not different. This is unconditional
+and has no flag.
+
+Defender nodes try capturing moves before the rest, for the same reason in
+reverse: a defender node is abandoned as soon as one reply escapes mate, and
+capturing the mating piece is the most common escape, so finding it early skips
+whole subtrees. Also unconditional.
 
 > **Warning:** a single deep position can allocate gigabytes. Use `--max-mate`
 > and `--limit` to bound how deep and how many positions are attempted.
 
 ## Performance and memory
 
-Measured on a 31 GB machine, release build, one position at a time,
-`--no-progress --stats`.
+Measured on an AMD Ryzen 7 5700X (8 cores, 32 MiB L3) with 31 GB of RAM,
+release build, one position at a time, `--no-progress --stats`, default 16 MB
+table, wall times are medians of three runs.
 
 Dense middlegame,
 `7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1`:
 
-| plies | wall | peak RSS | nodes | distinct positions memoised |
+| plies | wall | peak RSS | nodes | live entries |
 |---|---|---|---|---|
-| 7 | 0.01 s | 5.8 MB | 24,551 | 17,118 |
-| 9 | 0.13 s | 17.3 MB | 378,814 | 257,508 |
-| 11 | 1.44 s | 108.7 MB | 4,199,876 | 2,826,075 |
-| 13 | 72.68 s | 3,346.7 MB | 160,511,894 | 112,490,092 |
+| 7 | 0.01 s | 20 MB | 18,382 | 13,191 |
+| 9 | 0.05 s | 20 MB | 185,950 | 129,626 |
+| 11 | 0.42 s | 20 MB | 1,705,994 | 881,214 |
+| 13 | 12.76 s | 21 MB | 61,931,864 | 1,048,576 (table full) |
 
-Cost grows steeply and unevenly with depth: on this position the per-move factor
-measured **13x, 13x, then 44x**, and peak memory grew **3.4x, 6.4x, then 31x**.
-**Memory is the binding constraint, not time.** Extrapolating one more ply puts
-15 plies near 100 GB, which is unreachable on a 31 GB machine, so roughly 13
-plies is the current practical ceiling for dense positions — and it is a memory
-ceiling.
+Sparse endgame, `4k3/8/8/8/8/8/8/3RK3 w - - 0 1` (K+R vs K):
 
-Position type matters more than depth. A sparse endgame,
-`4k3/8/8/8/8/8/8/3RK3 w - - 0 1` (K+R vs K), reaches 11 plies in 0.02 s and
-6.0 MB, and 15 plies in 0.09 s and 7.4 MB. The dense middlegame above cannot
-reach 15 plies at all.
+| plies | wall | peak RSS | nodes | live entries |
+|---|---|---|---|---|
+| 11 | 0.03 s | 20 MB | 126,509 | 27,495 |
+| 15 | 0.09 s | 20 MB | 836,912 | 101,604 |
 
-`--min-cache-horizon` is the available lever. On the dense 13-ply case, `3` cuts
-peak memory **7.9x** (3.35 GB → 422 MB) for **+44%** wall time, and `5` cuts it
-**110x** (→ 30.5 MB) for **3.2x** wall time. It never changes the answer. The
-default of `1` is unchanged because sparse endgames regress badly under it:
-`4k3/8/8/8/8/8/8/3RK3` at 15 plies is **3.3x** slower at `3` for a **1.9%**
-memory saving.
+**Peak memory is essentially flat.** It is set by the table budget, not by the
+position, which is the point of a bounded table: a 13-ply dense search and a
+mate-in-1 both sit near 20 MB. The table saturates at 13 plies — 1,048,576
+entries is exactly the 16 MB capacity — and the search absorbs that by
+recomputing rather than by growing.
+
+**Time is now the binding constraint, not memory.** Cost still grows steeply and
+unevenly with depth, and the growth factor itself grows: on a deep forced-mate
+run the last four depths cost 1.5x, 2.8x, 11.5x then 36x their predecessor, so
+the final depth was 97% of the whole run. That is why no completion estimate is
+offered.
+
+Position type matters more than depth: the sparse endgame reaches 15 plies in
+0.09 s, while the dense middlegame needs 12.76 s for 13.
+
+Throughput runs at roughly **4 million nodes per second** on this machine, which
+is a more stable predictor than any per-depth extrapolation.
 
 The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **3.56 s**.
 
@@ -160,10 +256,16 @@ The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **3.56 s**.
   comparing output against external sources.
 - Only mates for the side to move are found, so EPD `bm #-N` entries (where the
   side to move is mated) are unsupported.
-- **Dense positions beyond about 13 plies are out of reach for memory reasons.**
-  A dense middlegame at 13 plies already peaks near 3.35 GB, and the next ply
-  extrapolates to roughly 100 GB, beyond a 31 GB machine. Sparse endgames scale
-  much further.
+- **Depth is limited by time, not memory.** The bounded table keeps peak memory
+  near the configured budget at any depth, so the practical ceiling is however
+  long you are willing to wait. Each additional ply on a dense position has
+  measured anywhere from 3x to 36x the cost of the one before it, and the factor
+  grows with depth, so the wall arrives abruptly.
+- **`--max-ply` has no upper bound.** Recursion depth equals plies, so an absurd
+  value will overflow the stack. Rust reports that as a clean
+  `thread 'main' has overflowed its stack` abort rather than corrupting
+  anything, but nothing stops you asking for it.
+- **The search is single-threaded.** One core, roughly 4M nodes/s.
 
 ## Testing
 
