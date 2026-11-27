@@ -1,3 +1,4 @@
+use super::checks::check_masks;
 use super::memo::{IdentityHasher, Memo};
 use super::position::Position;
 use cozy_chess::{Board, GameStatus, Move};
@@ -95,7 +96,7 @@ impl Position {
         }
 
         let mut edges = Vec::new();
-        board.generate_moves(|moves| {
+        let mut walk = |moves: cozy_chess::PieceMoves| {
             for mv in moves {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
@@ -119,8 +120,25 @@ impl Position {
                     self.build_graph_node(&child, child_value, !is_alpha, graph, index, cache);
                 edges.push((mv, child_index));
             }
-            false
-        });
+        };
+
+        if is_alpha && self.forced {
+            let masks = check_masks(board);
+            board.generate_moves_for(masks.sources, |moves| {
+                walk(moves);
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= masks.dests;
+                walk(moves);
+                false
+            });
+        } else {
+            board.generate_moves(|moves| {
+                walk(moves);
+                false
+            });
+        }
         graph.nodes[node_index as usize].edges = edges;
 
         node_index

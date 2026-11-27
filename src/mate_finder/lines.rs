@@ -1,3 +1,4 @@
+use super::checks::check_masks;
 use super::memo::Memo;
 use super::position::Position;
 use super::types::{ChessLines, ChessMoves};
@@ -21,6 +22,10 @@ impl Position {
     /// child having *some* distance is required. Every move must be legal in
     /// its position, and the line must end in checkmate with the final
     /// position's distance being 0.
+    ///
+    /// In forced mode a mating-side move must additionally be a check; a line
+    /// whose mating side plays a quiet move is rejected even if it is a
+    /// fastest mate in the ordinary sense.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
         let mut cache = self.memo_for();
         self.verify_line_with(moves, &mut cache)
@@ -45,9 +50,12 @@ impl Position {
             if !board.is_legal(*mv) {
                 return false;
             }
+            let is_alpha = i % 2 == 0;
             board.play_unchecked(*mv);
             remaining -= 1;
-            let is_alpha = i % 2 == 0;
+            if is_alpha && self.forced && board.checkers().is_empty() {
+                return false;
+            }
             let child_distance = self
                 .eval_node(&board, !is_alpha, remaining, cache)
                 .or_else(|| (is_alpha && board.status() == GameStatus::Won).then_some(0));
@@ -159,7 +167,7 @@ impl Position {
             return;
         }
 
-        board.generate_moves(|moves| {
+        let mut walk = |moves: cozy_chess::PieceMoves| {
             for mv in moves {
                 let mut child = board.clone();
                 child.play_unchecked(mv);
@@ -186,8 +194,25 @@ impl Position {
                 self.collect_solutions(&child, path, emit, !is_alpha, child_value, cache);
                 path.pop();
             }
-            false
-        });
+        };
+
+        if is_alpha && self.forced {
+            let masks = check_masks(board);
+            board.generate_moves_for(masks.sources, |moves| {
+                walk(moves);
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= masks.dests;
+                walk(moves);
+                false
+            });
+        } else {
+            board.generate_moves(|moves| {
+                walk(moves);
+                false
+            });
+        }
     }
 }
 

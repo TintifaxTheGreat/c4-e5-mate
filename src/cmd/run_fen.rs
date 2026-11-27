@@ -46,10 +46,17 @@ fn progress_for(opts: &FenOptions) -> Progress {
     progress
 }
 
-fn apply_memo(position: Position, opts: &FenOptions) -> Position {
-    match opts.memo_mb {
+fn build_position(opts: &FenOptions) -> Position {
+    let position = Position::new(opts.fen.clone(), opts.max_ply)
+        .with_min_cache_horizon(opts.min_cache_horizon);
+    let position = match opts.memo_mb {
         Some(mb) => position.with_memo_mb(mb),
         None => position,
+    };
+    if opts.forced {
+        position.with_forced()
+    } else {
+        position
     }
 }
 
@@ -96,11 +103,7 @@ fn print_stats(position: &Position) {
 /// it per move would be noise.
 fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
-    let position = apply_memo(
-        Position::new(opts.fen.clone(), opts.max_ply)
-            .with_min_cache_horizon(opts.min_cache_horizon),
-        opts,
-    );
+    let position = build_position(opts);
     let mut progress = progress_for(opts);
 
     let found = position.best_moves_with_progress(|event| match event {
@@ -140,11 +143,7 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
     let to_stdout = matches!(destination, Destination::Stdout);
     let time_start = time::Instant::now();
-    let position = apply_memo(
-        Position::new(opts.fen.clone(), opts.max_ply)
-            .with_min_cache_horizon(opts.min_cache_horizon),
-        opts,
-    );
+    let position = build_position(opts);
 
     let mut progress = progress_for(opts);
 

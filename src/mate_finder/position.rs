@@ -73,6 +73,9 @@ pub struct Position {
     /// unfiltered table; raising it trades memory for recomputation.
     min_cache_horizon: usize,
     memo_mb: Option<usize>,
+    /// When true, only checking moves by the mating side are considered, so
+    /// the reported distance is the shortest all-checks mate.
+    pub(crate) forced: bool,
 }
 
 impl Position {
@@ -109,6 +112,7 @@ impl Position {
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
             min_cache_horizon: 1,
             memo_mb: None,
+            forced: false,
         }
     }
 
@@ -132,6 +136,20 @@ impl Position {
     /// based on available memory.
     pub fn with_memo_mb(mut self, mb: usize) -> Self {
         self.memo_mb = Some(mb);
+        self
+    }
+
+    /// Restricts the search to all-checks mates: every move played by the
+    /// mating side must be a check, while the defender remains free to play
+    /// any legal move.
+    ///
+    /// The result is the shortest such mate, so it is always at least as long
+    /// as the ordinary forced-mate distance; a position whose optimal mate
+    /// needs a quiet move by the mating side has no forced mate at all. The
+    /// memo holds only forced distances, so a `Position` in this mode must not
+    /// share its table with one in the other.
+    pub fn with_forced(mut self) -> Self {
+        self.forced = true;
         self
     }
 
@@ -205,6 +223,13 @@ impl Position {
     /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
     /// defender is not mated, so it is not a solution.
     ///
+    /// In forced mode an alpha node considers only checking moves, filtered
+    /// with the same `check_masks` superset as the final ply: any check the
+    /// side to move can give has its destination in `dests` or its source in
+    /// `sources`, so no mate is lost. A quiet move is simply not part of the
+    /// all-checks search, so the distance returned is the shortest all-checks
+    /// mate rather than the shortest mate.
+    ///
     /// The per-move `board.clone()` is required because `cozy-chess` provides
     /// no `unmake`; `Board` is 104 bytes, so the cost is irreducible in the
     /// hot path.
@@ -261,7 +286,7 @@ impl Position {
                     }
                 }
             };
-            if remaining == 1 {
+            if remaining == 1 || self.forced {
                 #[cfg(debug_assertions)]
                 validate_check_gen(board);
                 let masks = check_masks(board);
@@ -478,51 +503,89 @@ impl Position {
         let mut distance = root_distance;
         let mut is_alpha = true;
         while distance > 0 {
-            let mut chosen_move = None;
-            let mut chosen_child = None;
-            let mut chosen_value = 0;
-            let mut best_value = 0;
-            board.generate_moves(|moves| {
-                for mv in moves {
-                    let mut child = board.clone();
-                    child.play_unchecked(mv);
-                    let memoised = cache
-                        .get(child.hash())
-                        .and_then(|entry| entry.exact)
-                        .map(|exact| exact as usize);
-                    let value = match memoised {
-                        Some(v) => Some(v),
-                        None => self.eval_node(&child, !is_alpha, distance - 1, &mut cache),
-                    };
-                    let Some(value) = value else {
-                        continue;
-                    };
-                    if is_alpha {
-                        if value != distance - 1 {
+            let mut chosen: Option<(Move, Board, usize)> = None;
+            if is_alpha && self.forced {
+                let masks = check_masks(&board);
+                board.generate_moves_for(masks.sources, |moves| {
+                    for mv in moves {
+                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
                             continue;
-                        }
-                        chosen_move = Some(mv);
-                        chosen_child = Some(child);
-                        chosen_value = value;
+                        };
+                        chosen = Some((mv, child, value));
                         return true;
-                    } else {
-                        if value > best_value {
-                            best_value = value;
-                            chosen_move = Some(mv);
-                            chosen_child = Some(child);
-                            chosen_value = value;
+                    }
+                    false
+                });
+                if chosen.is_none() {
+                    board.generate_moves_for(!masks.sources, |mut moves| {
+                        moves.to &= masks.dests;
+                        for mv in moves {
+                            let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                                continue;
+                            };
+                            chosen = Some((mv, child, value));
+                            return true;
+                        }
+                        false
+                    });
+                }
+            } else {
+                board.generate_moves(|moves| {
+                    for mv in moves {
+                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                            continue;
+                        };
+                        if is_alpha {
+                            chosen = Some((mv, child, value));
+                            return true;
+                        }
+                        match &chosen {
+                            None => chosen = Some((mv, child, value)),
+                            Some((_, _, best_value)) if value > *best_value => {
+                                chosen = Some((mv, child, value));
+                            }
+                            _ => {}
                         }
                     }
-                }
-                false
-            });
-            let mv = chosen_move.expect("a node with a distance always has a following child");
+                    false
+                });
+            }
+            let (mv, child, value) = chosen.expect("a node with a distance always has a following child");
             line.push(mv);
-            board = chosen_child.expect("chosen move has a child board");
-            distance = chosen_value;
+            board = child;
+            distance = value;
             is_alpha = !is_alpha;
         }
         Some(line)
+    }
+
+    /// Evaluates one child of a principal-variation node and returns it when it
+    /// belongs on the line: at a mating-side node the child's distance must be
+    /// exactly one less than the node's, at a defender node any distance at all
+    /// qualifies and the caller keeps the largest.
+    fn pv_child(
+        &self,
+        mv: Move,
+        board: &Board,
+        is_alpha: bool,
+        distance: usize,
+        cache: &mut Memo,
+    ) -> Option<(Move, Board, usize)> {
+        let mut child = board.clone();
+        child.play_unchecked(mv);
+        let memoised = cache
+            .get(child.hash())
+            .and_then(|entry| entry.exact)
+            .map(|exact| exact as usize);
+        let value = match memoised {
+            Some(v) => Some(v),
+            None => self.eval_node(&child, !is_alpha, distance - 1, cache),
+        }?;
+        if is_alpha {
+            (value == distance - 1).then_some((mv, child, value))
+        } else {
+            Some((mv, child, value))
+        }
     }
 
     /// Returns the forced-mate distance in plies together with every root move
@@ -554,24 +617,44 @@ impl Position {
         let root_distance =
             self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
         let mut best = Vec::new();
-        self.board.generate_moves(|moves| {
-            for mv in moves {
-                let mut child = self.board.clone();
-                child.play_unchecked(mv);
-                let memoised = cache
-                    .get(child.hash())
-                    .and_then(|entry| entry.exact)
-                    .map(|exact| exact as usize);
-                let value = match memoised {
-                    Some(v) => Some(v),
-                    None => self.eval_node(&child, false, root_distance - 1, &mut cache),
-                };
-                if value == Some(root_distance - 1) {
-                    best.push(mv);
-                }
+        let mut evaluate_root = |mv: Move, cache: &mut FixedTable| {
+            let mut child = self.board.clone();
+            child.play_unchecked(mv);
+            let memoised = cache
+                .get(child.hash())
+                .and_then(|entry| entry.exact)
+                .map(|exact| exact as usize);
+            let value = match memoised {
+                Some(v) => Some(v),
+                None => self.eval_node(&child, false, root_distance - 1, cache),
+            };
+            if value == Some(root_distance - 1) {
+                best.push(mv);
             }
-            false
-        });
+        };
+        if self.forced {
+            let masks = check_masks(&self.board);
+            self.board.generate_moves_for(masks.sources, |moves| {
+                for mv in moves {
+                    evaluate_root(mv, &mut cache);
+                }
+                false
+            });
+            self.board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= masks.dests;
+                for mv in moves {
+                    evaluate_root(mv, &mut cache);
+                }
+                false
+            });
+        } else {
+            self.board.generate_moves(|moves| {
+                for mv in moves {
+                    evaluate_root(mv, &mut cache);
+                }
+                false
+            });
+        }
         Some((root_distance, best))
     }
 }
@@ -773,5 +856,59 @@ mod tests {
         let mut events = Vec::new();
         let with_progress = p.mate_distance_with_progress(|e| events.push(e));
         assert_eq!(plain, with_progress);
+    }
+
+    /// A K+R endgame where the optimal mate begins with a quiet rook move,
+    /// so the forced (all-checks) search finds no mate within the horizon.
+    #[test]
+    fn forced_mate_is_none_when_optimal_mate_needs_a_quiet_move() {
+        let fen = "8/7k/8/8/8/8/1K6/R7 w - - 0 1";
+        let p = Position::new(fen.to_string(), 9).with_forced();
+        assert_eq!(p.mate_distance(), None);
+    }
+
+    /// A mate-in-1 is a check by definition, so the forced and ordinary
+    /// distances agree.
+    #[test]
+    fn forced_mate_equals_ordinary_mate_for_mate_in_1() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1).with_forced();
+        assert_eq!(p.mate_distance(), Some(1));
+        let pv = p.principal_variation().expect("forced mate");
+        assert_eq!(pv.len(), 1);
+        assert!(p.verify_line(&pv));
+    }
+
+    /// In forced mode the principal variation contains only checks by the
+    /// mating side: every even-indexed move puts the defender in check.
+    #[test]
+    fn forced_principal_variation_contains_only_checks() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1).with_forced();
+        let pv = p.principal_variation().expect("forced mate");
+        let mut board = p.board.clone();
+        for (i, mv) in pv.iter().enumerate() {
+            board.play_unchecked(*mv);
+            if i % 2 == 0 {
+                assert!(
+                    !board.checkers().is_empty(),
+                    "mating-side move {} is not a check",
+                    mv
+                );
+            }
+        }
+    }
+
+    /// `best_moves` in forced mode returns only checking root moves.
+    #[test]
+    fn forced_best_moves_are_all_checks() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1).with_forced();
+        let (_, moves) = p.best_moves().expect("forced mate");
+        for mv in &moves {
+            let mut child = p.board.clone();
+            child.play_unchecked(*mv);
+            assert!(!child.checkers().is_empty(), "root move {} is not a check", mv);
+        }
     }
 }
