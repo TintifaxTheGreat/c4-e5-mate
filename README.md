@@ -206,37 +206,44 @@ whole subtrees. Also unconditional.
 
 ## Performance and memory
 
-Measured on a 31 GB machine, release build, one position at a time,
-`--no-progress --stats`.
+Measured on an AMD Ryzen 7 5700X (8 cores, 32 MiB L3) with 31 GB of RAM,
+release build, one position at a time, `--no-progress --stats`, default 16 MB
+table, wall times are medians of three runs.
 
 Dense middlegame,
 `7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1`:
 
-| plies | wall | peak RSS | nodes | distinct positions memoised |
+| plies | wall | peak RSS | nodes | live entries |
 |---|---|---|---|---|
-| 7 | 0.01 s | 5.8 MB | 24,551 | 17,118 |
-| 9 | 0.13 s | 17.3 MB | 378,814 | 257,508 |
-| 11 | 1.44 s | 108.7 MB | 4,199,876 | 2,826,075 |
-| 13 | 72.68 s | 3,346.7 MB | 160,511,894 | 112,490,092 |
+| 7 | 0.01 s | 20 MB | 18,382 | 13,191 |
+| 9 | 0.05 s | 20 MB | 185,950 | 129,626 |
+| 11 | 0.42 s | 20 MB | 1,705,994 | 881,214 |
+| 13 | 12.76 s | 21 MB | 61,931,864 | 1,048,576 (table full) |
 
-Cost grows steeply and unevenly with depth: on this position the per-move factor
-measured **13x, 13x, then 44x**, and peak memory grew **3.4x, 6.4x, then 31x**.
-**Memory is the binding constraint, not time.** Extrapolating one more ply puts
-15 plies near 100 GB, which is unreachable on a 31 GB machine, so roughly 13
-plies is the current practical ceiling for dense positions — and it is a memory
-ceiling.
+Sparse endgame, `4k3/8/8/8/8/8/8/3RK3 w - - 0 1` (K+R vs K):
 
-Position type matters more than depth. A sparse endgame,
-`4k3/8/8/8/8/8/8/3RK3 w - - 0 1` (K+R vs K), reaches 11 plies in 0.02 s and
-6.0 MB, and 15 plies in 0.09 s and 7.4 MB. The dense middlegame above cannot
-reach 15 plies at all.
+| plies | wall | peak RSS | nodes | live entries |
+|---|---|---|---|---|
+| 11 | 0.03 s | 20 MB | 126,509 | 27,495 |
+| 15 | 0.09 s | 20 MB | 836,912 | 101,604 |
 
-`--min-cache-horizon` is the available lever. On the dense 13-ply case, `3` cuts
-peak memory **7.9x** (3.35 GB → 422 MB) for **+44%** wall time, and `5` cuts it
-**110x** (→ 30.5 MB) for **3.2x** wall time. It never changes the answer. The
-default of `1` is unchanged because sparse endgames regress badly under it:
-`4k3/8/8/8/8/8/8/3RK3` at 15 plies is **3.3x** slower at `3` for a **1.9%**
-memory saving.
+**Peak memory is essentially flat.** It is set by the table budget, not by the
+position, which is the point of a bounded table: a 13-ply dense search and a
+mate-in-1 both sit near 20 MB. The table saturates at 13 plies — 1,048,576
+entries is exactly the 16 MB capacity — and the search absorbs that by
+recomputing rather than by growing.
+
+**Time is now the binding constraint, not memory.** Cost still grows steeply and
+unevenly with depth, and the growth factor itself grows: on a deep forced-mate
+run the last four depths cost 1.5x, 2.8x, 11.5x then 36x their predecessor, so
+the final depth was 97% of the whole run. That is why no completion estimate is
+offered.
+
+Position type matters more than depth: the sparse endgame reaches 15 plies in
+0.09 s, while the dense middlegame needs 12.76 s for 13.
+
+Throughput runs at roughly **4 million nodes per second** on this machine, which
+is a more stable predictor than any per-depth extrapolation.
 
 The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **3.56 s**.
 
@@ -249,10 +256,16 @@ The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **3.56 s**.
   comparing output against external sources.
 - Only mates for the side to move are found, so EPD `bm #-N` entries (where the
   side to move is mated) are unsupported.
-- **Dense positions beyond about 13 plies are out of reach for memory reasons.**
-  A dense middlegame at 13 plies already peaks near 3.35 GB, and the next ply
-  extrapolates to roughly 100 GB, beyond a 31 GB machine. Sparse endgames scale
-  much further.
+- **Depth is limited by time, not memory.** The bounded table keeps peak memory
+  near the configured budget at any depth, so the practical ceiling is however
+  long you are willing to wait. Each additional ply on a dense position has
+  measured anywhere from 3x to 36x the cost of the one before it, and the factor
+  grows with depth, so the wall arrives abruptly.
+- **`--max-ply` has no upper bound.** Recursion depth equals plies, so an absurd
+  value will overflow the stack. Rust reports that as a clean
+  `thread 'main' has overflowed its stack` abort rather than corrupting
+  anything, but nothing stops you asking for it.
+- **The search is single-threaded.** One core, roughly 4M nodes/s.
 
 ## Testing
 
