@@ -158,17 +158,33 @@ L3 that is 16 MB. The target is cache residency rather than capacity: this
 search is memory-latency-bound, so a table that fits in L3 makes every probe an
 L3 hit, and a bigger table costs **both** memory and time.
 
-That is worth stating plainly because it inverts the usual expectation. A
-larger table always does less *work* and more often takes *longer*:
+That is worth stating plainly because it inverts the usual expectation. **A
+larger table always does less *work* and still takes *longer*.** Wall time
+(median of three) and peak RSS:
 
 | position | 4 MB | **16 MB (default)** | 64 MB | 256 MB |
 |---|---|---|---|---|
-| sparse K+R, 15 plies | 0.08 s / 8 MB | **0.09 s / 20 MB** | 0.14 s / 68 MB | 0.27 s / 206 MB |
-| dense middlegame, 11 plies | 0.38 s / 8 MB | **0.42 s / 20 MB** | 0.44 s / 68 MB | 0.60 s / 260 MB |
-| dense middlegame, 13 plies | 13.01 s / 9 MB | **12.76 s / 21 MB** | 13.67 s / 69 MB | 13.73 s / 261 MB |
+| sparse K+R, 15 plies | 0.09 s / 8 MB | 0.10 s / 20 MB | 0.15 s / 68 MB | 0.26 s / 207 MB |
+| dense middlegame, 11 plies | 0.40 s / 8 MB | 0.43 s / 20 MB | 0.46 s / 68 MB | 0.60 s / 260 MB |
+| tactical, 11 plies | 2.81 s / 9 MB | **2.65 s / 20 MB** | 3.17 s / 68 MB | 3.31 s / 261 MB |
+| dense middlegame, 13 plies | 9.51 s / 9 MB | **8.93 s / 21 MB** | 10.33 s / 69 MB | 10.18 s / 261 MB |
 
-Medians of three runs. At 13 plies the 256 MB table searches 51.4M nodes against
-the 16 MB table's 61.9M — 17% less work for 8% more time and twelve times the
+**On the two cases that take real time, 16 MB is the fastest size — both
+smaller and larger are worse.** Below it the table is too small and
+recomputation dominates; above it the table leaves L3 and every probe becomes a
+DRAM round trip. The sub-second rows favour 4 MB by a hair, but those margins
+are at the 0.01 s resolution of the timer and should not be read as a result.
+
+The node counts show how little capacity buys. At 13 plies:
+
+| `--memo-mb` | nodes | vs 16 MB |
+|---|---|---|
+| 4 | 51,822,356 | +15% work |
+| **16** | **45,060,574** | — |
+| 64 | 41,810,088 | −7% work, **+16% time** |
+| 256 | 37,903,353 | −16% work, **+14% time** |
+
+A 256 MB table does 16% less work and takes 14% longer for twelve times the
 memory. **Leave the default alone unless you have measured a gain on your own
 position.**
 
@@ -208,16 +224,24 @@ Dense middlegame,
 | plies | wall | peak RSS | nodes | live entries |
 |---|---|---|---|---|
 | 7 | 0.01 s | 20 MB | 18,382 | 13,191 |
-| 9 | 0.05 s | 20 MB | 185,950 | 129,626 |
-| 11 | 0.42 s | 20 MB | 1,705,994 | 881,214 |
-| 13 | 12.76 s | 21 MB | 61,931,864 | 1,048,576 (table full) |
+| 9 | 0.05 s | 20 MB | 186,049 | 129,744 |
+| 11 | 0.38 s | 21 MB | 1,808,284 | 910,857 |
+| 13 | 8.94 s | 21 MB | 45,060,574 | 1,048,576 (table full) |
 
 Sparse endgame, `4k3/8/8/8/8/8/8/3RK3 w - - 0 1` (K+R vs K):
 
 | plies | wall | peak RSS | nodes | live entries |
 |---|---|---|---|---|
-| 11 | 0.03 s | 20 MB | 126,509 | 27,495 |
-| 15 | 0.09 s | 20 MB | 836,912 | 101,604 |
+| 11 | 0.02 s | 20 MB | 126,518 | 27,512 |
+| 15 | 0.09 s | 21 MB | 834,932 | 101,761 |
+
+Absolute wall times carry about **10% batch-to-batch uncertainty** even on an
+idle machine — the same dense 13-ply case measured 8.93 s and 9.91 s minutes
+apart. Within a single batch the spread is far tighter (9.52 / 9.51 / 9.49), so
+figures measured together are comparable with each other; figures measured
+hours apart are not. That is why the benchmark suite asserts node counts and
+merely reports times, and why `scripts/ab.sh` interleaves two builds rather
+than timing them in sequence.
 
 **Peak memory is essentially flat.** It is set by the table budget, not by the
 position, which is the point of a bounded table: a 13-ply dense search and a
@@ -232,12 +256,13 @@ the final depth was 97% of the whole run. That is why no completion estimate is
 offered.
 
 Position type matters more than depth: the sparse endgame reaches 15 plies in
-0.09 s, while the dense middlegame needs 12.76 s for 13.
+0.09 s, while the dense middlegame needs 8.94 s for 13.
 
 Throughput runs at roughly **4 million nodes per second** on this machine, which
 is a more stable predictor than any per-depth extrapolation.
 
-The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **3.56 s**.
+The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **1.39 s**,
+all 111 found, 3,814,805 nodes at about 2.8M nodes/s.
 
 ## Limitations
 

@@ -49,31 +49,16 @@ pub struct Progress {
     levels: Vec<(Arc<AtomicU64>, Arc<AtomicU64>)>,
 }
 
-/// A prediction for the search: the estimated total duration, the fraction of
-/// it already elapsed, clamped below completion, and the estimated time
-/// remaining, floored at zero.
+/// The facts the display shows for the search: the real wall time since the
+/// search began, and the animation position.
 ///
-/// `elapsed` is the real wall time since the search began. `unreliable` records
-/// that the latest depth's actual time diverged from the regression prediction
-/// by more than a factor of `RESIDUAL_TOLERANCE`, so the estimate is known to
-/// be wrong and the display must switch to the indeterminate layout. `phase`
-/// selects the animation position; the repainter thread overwrites it with its
-/// own frame counter so the block advances on every repaint.
+/// `elapsed` is the real wall time since the search began. `phase` selects the
+/// animation position; the repainter thread overwrites it with its own frame
+/// counter so the block advances on every repaint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prediction {
-    pub predicted_total: Duration,
-    pub fraction: f64,
-    pub remaining: Duration,
     pub elapsed: Duration,
-    pub unreliable: bool,
     pub phase: usize,
-}
-
-/// An estimated total with no fraction or remaining time, offered only after
-/// three depths have completed so the regression has enough data to fit.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Estimate {
-    pub predicted_total: Duration,
 }
 
 /// The state a repainter thread renders from, copied out of [`Progress`] on
@@ -86,7 +71,6 @@ struct Snapshot {
     current_depth: Option<usize>,
     started: Instant,
     frame: usize,
-    unreliable: bool,
     stop: bool,
     nodes: Option<Arc<AtomicU64>>,
     levels: Vec<(Arc<AtomicU64>, Arc<AtomicU64>)>,
@@ -131,14 +115,9 @@ impl Painter {
                     continue;
                 }
                 guard.frame = guard.frame.wrapping_add(1);
-                let mut prediction = prediction_of(&guard.completed, guard.max_ply, guard.started);
+                let mut prediction = prediction_of(&guard.completed, guard.started);
                 if let Some(p) = prediction.as_mut() {
                     p.phase = guard.frame;
-                    if guard.unreliable {
-                        p.unreliable = true;
-                    } else if p.unreliable {
-                        guard.unreliable = true;
-                    }
                 }
                 let nodes = guard
                     .nodes
@@ -270,24 +249,10 @@ impl Progress {
         eprintln!("{} finished in {}", self.label, format_duration(elapsed));
     }
 
-    /// The fitted growth rate per ply from the log-linear regression, or
-    /// `None` until enough depths have completed.
-    #[cfg(test)]
-    pub fn growth_rate(&self) -> Option<f64> {
-        fit_log_linear(&self.completed).map(|(_, b)| b)
-    }
-
-    /// The predicted total work to exhaust `max_ply`, or `None` until enough
-    /// depths have completed.
-    #[cfg(test)]
-    pub fn estimate(&self) -> Option<Estimate> {
-        estimate_of(&self.completed, self.max_ply)
-    }
-
     /// The current prediction, or `None` until enough depths have completed.
     #[cfg(test)]
     pub fn prediction(&self) -> Option<Prediction> {
-        prediction_of(&self.completed, self.max_ply, self.started)
+        prediction_of(&self.completed, self.started)
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -298,7 +263,6 @@ impl Progress {
             current_depth: self.current_depth,
             started: self.started,
             frame: 0,
-            unreliable: false,
             stop: false,
             nodes: self.nodes.clone(),
             levels: self.levels.clone(),
@@ -331,142 +295,17 @@ impl Drop for Progress {
     }
 }
 
-/// Tolerance for the residual check: if the latest depth's actual time is
-/// outside this factor of the regression prediction, the estimate is marked
-/// unreliable. A factor of 4 is generous enough to absorb normal variance in
-/// chess search but catches the dramatic accelerations (10x, 40x) that make
-/// a geometric extrapolation meaningless.
-const RESIDUAL_TOLERANCE: f64 = 4.0;
-
-/// Minimum number of completed depths required before a regression fit is
-/// meaningful. Two points determine a line exactly, leaving no degrees of
-/// freedom to assess fit quality; three is the smallest set that can detect
-/// curvature.
+/// Minimum number of completed depths required before the bar switches from
+/// the spinner layout to the depth-and-elapsed layout.
 const MIN_FIT_POINTS: usize = 3;
 
-/// Samples below this are excluded from the fit. A depth that completes in
-/// microseconds carries almost no information about the cost of deep ones,
-/// and its logarithm is large and negative enough to dominate the least
-/// squares fit. A zero duration would make the fit NaN outright.
-const MIN_FIT_SECS: f64 = 1e-3;
-
-/// Fits a log-linear model `log(t) = a + b * d` to the completed depths by
-/// ordinary least squares, returning the slope `b` (growth rate per ply) and
-/// intercept `a`.
-///
-/// Chess search cost grows roughly exponentially with depth, so the log of
-/// the time is approximately linear in depth. Fitting all completed depths
-/// (rather than using only the last two) makes the estimate robust to a
-/// single noisy sample and produces a stable growth rate that changes
-/// gradually as new depths are added.
-fn fit_log_linear(completed: &[(usize, Duration)]) -> Option<(f64, f64)> {
-    let usable: Vec<(f64, f64)> = completed
-        .iter()
-        .filter(|(_, dur)| dur.as_secs_f64() >= MIN_FIT_SECS)
-        .map(|(depth, dur)| (*depth as f64, dur.as_secs_f64().ln()))
-        .collect();
-    if usable.len() < MIN_FIT_POINTS {
-        return None;
-    }
-    let n = usable.len() as f64;
-    let mut sum_d = 0.0;
-    let mut sum_lt = 0.0;
-    let mut sum_dd = 0.0;
-    let mut sum_dlt = 0.0;
-    for &(d, lt) in &usable {
-        sum_d += d;
-        sum_lt += lt;
-        sum_dd += d * d;
-        sum_dlt += d * lt;
-    }
-    let denom = n * sum_dd - sum_d * sum_d;
-    if denom.abs() < 1e-12 {
-        return None;
-    }
-    let b = (n * sum_dlt - sum_d * sum_lt) / denom;
-    let a = (sum_lt - b * sum_d) / n;
-    if !a.is_finite() || !b.is_finite() {
-        return None;
-    }
-    Some((a, b))
-}
-
-/// Predicts the time for depth `d` from a fitted log-linear model.
-fn predict_time(a: f64, b: f64, d: usize) -> f64 {
-    (a + b * d as f64).exp()
-}
-
-/// Checks whether the latest completed depth is consistent with the regression
-/// fit from the depths before it. Returns `true` if the residual (ratio of
-/// actual to predicted) is within `RESIDUAL_TOLERANCE`.
-///
-/// This is the early-detection mechanism: as soon as a depth finishes, we can
-/// compare its actual time to what the model (fitted on prior depths)
-/// predicted. If the divergence is large, the model is known to be wrong
-/// *before* the elapsed time has a chance to exceed the predicted total.
-///
-/// The check cannot judge until the prior depths alone support a fit, i.e.
-/// until at least `MIN_FIT_POINTS` depths precede the latest one. Returning
-/// `true` in that case means "no opinion", not "consistent".
-fn residual_ok(completed: &[(usize, Duration)]) -> bool {
+fn prediction_of(completed: &[(usize, Duration)], started: Instant) -> Option<Prediction> {
     if completed.len() < MIN_FIT_POINTS {
-        return true;
-    }
-    let (last_depth, last_dur) = *completed.last().unwrap();
-    let prior = &completed[..completed.len() - 1];
-    let Some((a, b)) = fit_log_linear(prior) else {
-        return true;
-    };
-    let predicted = predict_time(a, b, last_depth);
-    if predicted <= 0.0 {
-        return true;
-    }
-    let ratio = last_dur.as_secs_f64() / predicted;
-    (1.0 / RESIDUAL_TOLERANCE..=RESIDUAL_TOLERANCE).contains(&ratio)
-}
-
-fn estimate_of(completed: &[(usize, Duration)], max_ply: usize) -> Option<Estimate> {
-    let (a, b) = fit_log_linear(completed)?;
-    let last_depth = completed.last()?.0;
-    let mut total: f64 = completed.iter().map(|(_, d)| d.as_secs_f64()).sum();
-    let mut d = last_depth + 2;
-    while d <= max_ply {
-        total += predict_time(a, b, d);
-        d += 2;
-    }
-    if !total.is_finite() {
         return None;
     }
-    Some(Estimate {
-        predicted_total: Duration::from_secs_f64(total),
-    })
-}
-
-fn prediction_of(
-    completed: &[(usize, Duration)],
-    max_ply: usize,
-    started: Instant,
-) -> Option<Prediction> {
-    let estimate = estimate_of(completed, max_ply)?;
     let elapsed = started.elapsed();
-    let elapsed_secs = elapsed.as_secs_f64();
-    let total_secs = estimate.predicted_total.as_secs_f64();
-    let fraction = if total_secs <= 0.0 {
-        0.0
-    } else {
-        (elapsed_secs / total_secs).min(0.99)
-    };
-    let remaining_secs = (total_secs - elapsed_secs).max(0.0);
     let phase = (elapsed.as_millis() / REPAINT_INTERVAL.as_millis()) as usize;
-    let unreliable = !residual_ok(completed);
-    Some(Prediction {
-        predicted_total: estimate.predicted_total,
-        fraction,
-        remaining: Duration::from_secs_f64(remaining_secs),
-        elapsed,
-        unreliable,
-        phase,
-    })
+    Some(Prediction { elapsed, phase })
 }
 
 fn indeterminate_bar(phase: usize) -> String {
@@ -695,84 +534,13 @@ mod tests {
     #[test]
     fn no_prediction_before_three_depths() {
         let mut p = bar(Instant::now());
-        assert_eq!(p.growth_rate(), None);
-        assert_eq!(p.estimate(), None);
         assert_eq!(p.prediction(), None);
         p.depth_started(1);
         p.depth_finished(1, Duration::from_secs(1));
-        assert_eq!(p.growth_rate(), None);
-        assert_eq!(p.estimate(), None);
         assert_eq!(p.prediction(), None);
         p.depth_started(3);
         p.depth_finished(3, Duration::from_secs(2));
-        assert_eq!(p.growth_rate(), None);
-        assert_eq!(p.estimate(), None);
         assert_eq!(p.prediction(), None);
-    }
-
-    #[test]
-    fn zero_elapsed_gives_zero_fraction() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 2), (5, 4)]);
-        p.started = Instant::now();
-        let pred = p.prediction().expect("three depths completed");
-        assert!(pred.fraction < 1e-6);
-        assert!(pred.remaining >= pred.predicted_total - Duration::from_micros(1));
-    }
-
-    #[test]
-    fn uniform_costs_give_zero_growth_rate() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 2), (3, 2), (5, 2)]);
-        let rate = p.growth_rate().expect("three depths completed");
-        assert!(rate.abs() < 1e-6, "growth rate should be ~0, got {rate}");
-        let est = p.estimate().expect("estimate");
-        let total = est.predicted_total.as_secs_f64();
-        let expected: f64 = (1..=15).step_by(2).map(|_| 2.0).sum();
-        assert!((total - expected).abs() < 1e-6, "total {total}, expected {expected}");
-    }
-
-    #[test]
-    fn exponential_costs_are_fitted_smoothly() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 8), (5, 64)]);
-        let rate = p.growth_rate().expect("three depths completed");
-        assert!(rate > 0.0, "growth rate should be positive, got {rate}");
-        let est = p.estimate().expect("estimate");
-        let total = est.predicted_total.as_secs_f64();
-        assert!(total > 100.0, "total should be large for exponential growth, got {total}");
-    }
-
-    #[test]
-    fn steep_acceleration_marks_estimate_unreliable() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 2), (5, 4), (7, 100)]);
-        let pred = p.prediction().expect("prediction");
-        assert!(
-            pred.unreliable,
-            "a 25x jump at depth 7 should mark the estimate unreliable"
-        );
-    }
-
-    #[test]
-    fn consistent_growth_keeps_estimate_reliable() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 4), (5, 16), (7, 64)]);
-        let pred = p.prediction().expect("prediction");
-        assert!(
-            !pred.unreliable,
-            "consistent exponential growth should keep the estimate reliable"
-        );
-    }
-
-    #[test]
-    fn fraction_is_clamped_below_one() {
-        let started = Instant::now() - Duration::from_secs(1000);
-        let mut p = bar(started);
-        feed(&mut p, &[(1, 1), (3, 2), (5, 4)]);
-        let pred = p.prediction().expect("prediction");
-        assert_eq!(pred.fraction, 0.99);
-        assert_eq!(pred.remaining, Duration::ZERO);
     }
 
     /// The bar states facts only: which depth is running and how long the
@@ -832,47 +600,15 @@ mod tests {
         );
     }
 
-    /// The counterpart to `a_clean_fit_still_shows_no_percentage`: a fit the
-    /// residual check rejects produces the same line. The layout no longer
-    /// depends on the fit's quality at all, which is the point of the change.
-    #[test]
-    fn a_rejected_fit_shows_the_same_layout() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 2), (5, 4), (7, 100)]);
-        let pred = p.prediction().expect("prediction");
-        assert!(pred.unreliable, "this fit should fail its residual check");
-        let line = format_line(
-            "Finding mate positions",
-            15,
-            Some(pred),
-            p.current_depth,
-            p.completed.len(),
-            0,
-            None,
-        );
-        assert!(!line.contains('%'), "{line}");
-        assert!(!line.contains("Remaining"), "{line}");
-        assert!(line.contains("elapsed"), "{line}");
-        assert!(
-            line.contains("depth 7/15"),
-            "must show the depth: {line}"
-        );
-        assert!(
-            !line.contains("unreliable"),
-            "the display no longer labels the estimate: {line}"
-        );
-    }
-
-    /// A fit that passes its own residual check earns no extra confidence in
-    /// the display. Measured on one position, the final depth was 36x the
-    /// previous one and 97% of the whole runtime, so a fit that looks clean on
-    /// the completed depths still says nothing about the depth that matters.
+    /// The display earns no extra confidence from how well the completed
+    /// depths fit a model. Measured on one position, the final depth was 36x
+    /// the previous one and 97% of the whole runtime, so the completed depths
+    /// say nothing about the depth that matters.
     #[test]
     fn a_clean_fit_still_shows_no_percentage() {
         let mut p = bar(Instant::now());
         feed(&mut p, &[(1, 1), (3, 2), (5, 4)]);
         let pred = p.prediction().expect("prediction");
-        assert!(!pred.unreliable, "this fit should pass its residual check");
         let line = format_line(
             "Finding mate positions",
             15,
@@ -940,93 +676,6 @@ mod tests {
             first, second,
             "the indeterminate block must move between repaints"
         );
-    }
-
-    #[test]
-    fn residual_check_uses_prior_depths_only() {
-        let completed = vec![
-            (1, Duration::from_secs(1)),
-            (3, Duration::from_secs(2)),
-            (5, Duration::from_secs(4)),
-            (7, Duration::from_secs(8)),
-        ];
-        assert!(
-            residual_ok(&completed),
-            "consistent doubling should pass the residual check"
-        );
-        let completed = vec![
-            (1, Duration::from_secs(1)),
-            (3, Duration::from_secs(2)),
-            (5, Duration::from_secs(4)),
-            (7, Duration::from_secs(200)),
-        ];
-        assert!(
-            !residual_ok(&completed),
-            "a 25x jump should fail the residual check"
-        );
-    }
-
-    #[test]
-    fn fit_log_linear_recovers_known_slope() {
-        let b = 0.5;
-        let a = 0.1;
-        let completed: Vec<(usize, Duration)> = (1..=9)
-            .step_by(2)
-            .map(|d| (d, Duration::from_secs_f64((a + b * d as f64).exp())))
-            .collect();
-        let (a_fit, b_fit) = fit_log_linear(&completed).expect("fit");
-        assert!((b_fit - b).abs() < 1e-6, "slope {b_fit}, expected {b}");
-        assert!((a_fit - a).abs() < 1e-6, "intercept {a_fit}, expected {a}");
-    }
-
-    #[test]
-    fn residual_is_not_judged_until_the_prior_depths_support_a_fit() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 2), (5, 30)]);
-        let pred = p.prediction().expect("three depths completed");
-        assert!(
-            !pred.unreliable,
-            "with only two prior points there is no model to judge against"
-        );
-    }
-
-    #[test]
-    fn a_dramatic_acceleration_is_flagged_unreliable() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 2), (5, 4), (7, 400)]);
-        let pred = p.prediction().expect("four depths completed");
-        assert!(pred.unreliable, "a ~50x overshoot must be flagged");
-    }
-
-    #[test]
-    fn smooth_exponential_growth_is_not_flagged() {
-        let mut p = bar(Instant::now());
-        feed(&mut p, &[(1, 1), (3, 2), (5, 4), (7, 8)]);
-        let pred = p.prediction().expect("four depths completed");
-        assert!(!pred.unreliable, "clean doubling must not be flagged");
-    }
-
-    #[test]
-    fn sub_millisecond_depths_never_produce_a_non_finite_estimate() {
-        let mut p = bar(Instant::now());
-        p.depth_started(1);
-        p.depth_finished(1, Duration::ZERO);
-        p.depth_started(3);
-        p.depth_finished(3, Duration::from_micros(5));
-        p.depth_started(5);
-        p.depth_finished(5, Duration::from_secs(1));
-        p.depth_started(7);
-        p.depth_finished(7, Duration::from_secs(2));
-        if let Some(est) = p.estimate() {
-            assert!(
-                est.predicted_total.as_secs_f64().is_finite(),
-                "predicted total must be finite"
-            );
-        }
-        if let Some(pred) = p.prediction() {
-            assert!(pred.fraction.is_finite(), "fraction must be finite");
-            assert!((0.0..=1.0).contains(&pred.fraction));
-        }
     }
 
     #[test]

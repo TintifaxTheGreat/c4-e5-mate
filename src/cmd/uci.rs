@@ -22,6 +22,79 @@ const UCI_TIME_BOUNDED_PLY: usize = 999;
 /// hanging a GUI being the worse failure.
 const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
 
+/// The limits parsed from a `go` command.
+struct GoLimits {
+    mate_ply: Option<usize>,
+    depth_ply: Option<usize>,
+    movetime_ms: Option<u64>,
+    infinite: bool,
+}
+
+/// Parses the arguments of a `go` command.
+///
+/// `mate N` sets the horizon to `2N - 1`. `depth N` rounds an even `N` down to
+/// the nearest odd value, minimum 1, and emits an `info string` about the
+/// rounding; odd values pass through untouched. `movetime` and `infinite` are
+/// recognised. `wtime`, `btime`, `winc`, `binc`, `movestogo`, `nodes`,
+/// `searchmoves` and `ponder` are consumed and ignored.
+fn parse_go(mut args: SplitWhitespace) -> GoLimits {
+    let mut mate_ply: Option<usize> = None;
+    let mut depth_ply: Option<usize> = None;
+    let mut movetime_ms: Option<u64> = None;
+    let mut infinite = false;
+
+    while let Some(cmd) = args.next() {
+        match cmd {
+            "mate" => {
+                let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
+                if let Some(n) = n {
+                    mate_ply = Some(2 * n - 1);
+                } else {
+                    error!("Invalid mate value");
+                }
+            }
+            "depth" => {
+                let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
+                if let Some(n) = n {
+                    // The search ends on the mating side's move, so the
+                    // horizon must be odd. Round DOWN: a shallower search
+                    // is within what was asked for, a deeper one is not.
+                    let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
+                    if odd != n {
+                        write_uci_line(&format!(
+                            "info string depth {n} rounded down to {odd}; the search ends on the mating side's move"
+                        ));
+                    }
+                    depth_ply = Some(odd);
+                } else {
+                    error!("Invalid depth value");
+                }
+            }
+            "movetime" => {
+                movetime_ms = args.next().and_then(|s| s.parse::<u64>().ok());
+                if movetime_ms.is_none() {
+                    error!("Invalid movetime value");
+                }
+            }
+            "infinite" => {
+                infinite = true;
+            }
+            "wtime" | "btime" | "winc" | "binc" | "movestogo" | "nodes"
+            | "searchmoves" | "ponder" => {
+                args.next();
+            }
+            _ => break,
+        }
+    }
+
+    GoLimits {
+        mate_ply,
+        depth_ply,
+        movetime_ms,
+        infinite,
+    }
+}
+
 /// A UCI interface for a chess GUI.
 ///
 /// The engine answers `go mate N` and `go depth N` by searching for a forced
@@ -162,57 +235,15 @@ impl Uci {
     }
 
     /// UCI `go` command.
-    fn go(&mut self, mut args: SplitWhitespace) {
+    fn go(&mut self, args: SplitWhitespace) {
         self.stop();
 
-        let mut mate_ply: Option<usize> = None;
-        let mut depth_ply: Option<usize> = None;
-        let mut movetime_ms: Option<u64> = None;
-        let mut infinite = false;
-
-        while let Some(cmd) = args.next() {
-            match cmd {
-                "mate" => {
-                    let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
-                    if let Some(n) = n {
-                        mate_ply = Some(2 * n - 1);
-                    } else {
-                        error!("Invalid mate value");
-                    }
-                }
-                "depth" => {
-                    let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
-                    if let Some(n) = n {
-                        // The search ends on the mating side's move, so the
-                        // horizon must be odd. Round DOWN: a shallower search
-                        // is within what was asked for, a deeper one is not.
-                        let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
-                        if odd != n {
-                            self.send_string(&format!(
-                                "info string depth {n} rounded down to {odd}; the search ends on the mating side's move"
-                            ));
-                        }
-                        depth_ply = Some(odd);
-                    } else {
-                        error!("Invalid depth value");
-                    }
-                }
-                "movetime" => {
-                    movetime_ms = args.next().and_then(|s| s.parse::<u64>().ok());
-                    if movetime_ms.is_none() {
-                        error!("Invalid movetime value");
-                    }
-                }
-                "infinite" => {
-                    infinite = true;
-                }
-                "wtime" | "btime" | "winc" | "binc" | "movestogo" | "nodes"
-                | "searchmoves" | "ponder" => {
-                    args.next();
-                }
-                _ => break,
-            }
-        }
+        let GoLimits {
+            mate_ply,
+            depth_ply,
+            movetime_ms,
+            infinite,
+        } = parse_go(args);
 
         // An explicit mate or depth limit bounds the search by horizon. Otherwise
         // it is bounded by time, so the horizon must not be the limiting factor.
@@ -447,103 +478,84 @@ mod tests {
     const CASTLING_FEN: &str = "8/8/8/8/8/8/4QRb1/R3K2k w Q - 0 1";
     const NO_MATE_FEN: &str = "8/8/8/8/8/8/8/4K2k w - - 0 1";
 
-    fn parse_go_ply(cmd: &str) -> (Option<usize>, Option<usize>) {
-        let mut mate_ply: Option<usize> = None;
-        let mut depth_ply: Option<usize> = None;
-        let mut args = cmd.split_whitespace().skip(1);
-        while let Some(word) = args.next() {
-            match word {
-                "mate" => {
-                    if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        mate_ply = Some(2 * n - 1);
-                    }
-                }
-                "depth" => {
-                    if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
-                        depth_ply = Some(odd);
-                    }
-                }
-                _ => {
-                    args.next();
-                }
-            }
-        }
-        (mate_ply, depth_ply)
+    fn parse_go_cmd(cmd: &str) -> GoLimits {
+        let mut args = cmd.split_whitespace();
+        assert_eq!(args.next(), Some("go"));
+        parse_go(args)
     }
 
     #[test]
     fn go_mate_4_maps_to_max_ply_7() {
-        let (mate, depth) = parse_go_ply("go mate 4");
-        assert_eq!(mate, Some(7));
-        assert_eq!(depth, None);
+        let limits = parse_go_cmd("go mate 4");
+        assert_eq!(limits.mate_ply, Some(7));
+        assert_eq!(limits.depth_ply, None);
     }
 
     #[test]
     fn go_depth_7_maps_to_max_ply_7() {
-        let (mate, depth) = parse_go_ply("go depth 7");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(7));
+        let limits = parse_go_cmd("go depth 7");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(7));
     }
 
     #[test]
     fn go_mate_and_depth_together_mate_wins() {
-        let (mate, depth) = parse_go_ply("go mate 4 depth 9");
-        assert_eq!(mate, Some(7));
-        assert_eq!(depth, Some(9));
-        let resolved = mate.or(depth).unwrap_or(DEFAULT_MAX_PLY);
+        let limits = parse_go_cmd("go mate 4 depth 9");
+        assert_eq!(limits.mate_ply, Some(7));
+        assert_eq!(limits.depth_ply, Some(9));
+        let resolved = limits.mate_ply.or(limits.depth_ply).unwrap_or(DEFAULT_MAX_PLY);
         assert_eq!(resolved, 7);
     }
 
     #[test]
     fn bare_go_gives_default_max_ply() {
-        let (mate, depth) = parse_go_ply("go");
-        assert_eq!(mate, None);
-        assert_eq!(depth, None);
-        let resolved = mate.or(depth).unwrap_or(DEFAULT_MAX_PLY);
+        let limits = parse_go_cmd("go");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, None);
+        let resolved = limits.mate_ply.or(limits.depth_ply).unwrap_or(DEFAULT_MAX_PLY);
         assert_eq!(resolved, DEFAULT_MAX_PLY);
     }
 
     #[test]
     fn depth_8_rounds_down_to_7() {
-        let (mate, depth) = parse_go_ply("go depth 8");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(7));
+        let limits = parse_go_cmd("go depth 8");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(7));
     }
 
     #[test]
     fn depth_24_rounds_down_to_23() {
-        let (mate, depth) = parse_go_ply("go depth 24");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(23));
+        let limits = parse_go_cmd("go depth 24");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(23));
     }
 
     #[test]
     fn depth_23_stays_23() {
-        let (mate, depth) = parse_go_ply("go depth 23");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(23));
+        let limits = parse_go_cmd("go depth 23");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(23));
     }
 
     #[test]
     fn depth_2_rounds_down_to_1() {
-        let (mate, depth) = parse_go_ply("go depth 2");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(1));
+        let limits = parse_go_cmd("go depth 2");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(1));
     }
 
     #[test]
     fn depth_1_stays_1() {
-        let (mate, depth) = parse_go_ply("go depth 1");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(1));
+        let limits = parse_go_cmd("go depth 1");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(1));
     }
 
     #[test]
     fn depth_0_rounds_up_to_1() {
-        let (mate, depth) = parse_go_ply("go depth 0");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(1));
+        let limits = parse_go_cmd("go depth 0");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(1));
     }
 
     #[test]

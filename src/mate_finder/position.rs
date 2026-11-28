@@ -255,20 +255,22 @@ impl Position {
     /// When `remaining == 1` or `forced` is set the visit is restricted to the
     /// check superset, because only a check can complete a mate at the final
     /// ply and `forced` mode allows no quiet moves at all. Otherwise the visit
-    /// is a full enumeration in four ordered tiers: pieces whose source is in
+    /// is a full enumeration in three ordered tiers: pieces whose source is in
     /// `masks.sources` first, then pieces outside `sources` whose destination
-    /// is in `masks.dests`, then those whose destination holds an enemy piece,
-    /// then the rest. A superset is acceptable for ordering because nothing is
-    /// excluded, so the soundness argument that makes a superset mandatory for
-    /// filtering does not apply here. The capture tier is a weaker heuristic
-    /// than the check tier because alpha nodes have no cutoff, so it is
-    /// justified by measurement rather than by argument.
+    /// is in `masks.dests`, then the rest. A superset is acceptable for
+    /// ordering because nothing is excluded, so the soundness argument that
+    /// makes a superset mandatory for filtering does not apply here.
+    ///
+    /// Two further tiers have been tried and rejected on measurement: captures
+    /// between the checks and the remainder (−0.10% nodes) and flight-square
+    /// coverage (~0%, and 2.16% *worse* at 13 plies). Both reorder only the
+    /// non-checking moves, and that residue is where mates are not. See
+    /// `plans/move-ordering.md` before proposing a fourth tier.
     ///
     /// Every legal move is emitted exactly once: pieces in `sources` are
     /// consumed by pass 1 and excluded from the rest, while the other pieces
-    /// have their destinations partitioned three ways — `dests`, then
-    /// `enemy & !dests`, then `!enemy & !dests`. Those three are disjoint and
-    /// their union is everything.
+    /// have their destinations partitioned two ways — `dests`, then `!dests`.
+    /// Those are disjoint and their union is everything.
     fn for_each_alpha_move(&self, board: &Board, remaining: usize, mut f: impl FnMut(Move)) {
         let masks = check_masks(board);
         if remaining == 1 || self.forced {
