@@ -49,8 +49,8 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced]
-cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS]
+cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS]
 ```
 
 A bare argument is a value; a value prefixed with `@` is read from a file.
@@ -136,7 +136,7 @@ When stderr is not a terminal, no bar is drawn and output stays clean.
 
 `--stats` prints a single line to stderr after the search completes, reporting
 nodes evaluated, cache probes, hits on `exact`, hits on `failed_depth`, misses,
-inserts, insert-skips, peak entry count, the table budget in megabytes, and peak
+inserts, peak entry count, the table budget in megabytes, and peak
 resident memory in megabytes. It is only available in `--fen` mode.
 
 `table_mb` is a **budget, not consumption**. The table is allocated with zeroed
@@ -181,14 +181,6 @@ Two details that otherwise look like bugs:
   cannot change an answer.
 
 It is only available in `--fen` mode.
-
-`--min-cache-horizon N` is a **legacy tuning knob**, kept for experimentation.
-It skips memoising any node whose remaining search horizon is below `N` plies,
-trading recomputation for memory. It was useful when the table was unbounded and
-a dense 13-ply search peaked above 3 GB; with a bounded table defaulting to
-16 MB there is little left for it to save. The default of `1` inserts every
-non-terminal node. Skipping an insert never changes the answer, only the time
-taken, so any value is correct. It is only available in `--fen` mode.
 
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be

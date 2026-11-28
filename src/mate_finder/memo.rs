@@ -190,7 +190,7 @@ fn parse_cache_size(text: &str) -> Option<usize> {
 /// both stay resident; see the measurements recorded on `DEFAULT_MEMO_CAP_MB`.
 /// Also capped at 40% of available memory so a machine with a large cache but
 /// little free memory cannot be pushed into swap.
-pub(crate) fn default_memo_mb() -> usize {
+pub fn default_memo_mb() -> usize {
     let from_cache = l3_cache_bytes().map(|bytes| bytes / 2 / 1_048_576);
     let from_memory = available_memory_mb().map(|mb| mb * 2 / 5);
     let chosen = match (from_cache, from_memory) {

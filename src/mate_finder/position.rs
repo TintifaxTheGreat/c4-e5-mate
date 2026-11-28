@@ -6,7 +6,7 @@ use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{Board, GameStatus, Move};
 use std::cell::Cell;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,8 +53,6 @@ pub struct SearchStats {
     pub misses: u64,
     /// Entries inserted into the memo.
     pub inserts: u64,
-    /// Inserts skipped by the minimum cache horizon.
-    pub insert_skips: u64,
     /// Largest number of live memo entries seen.
     pub peak_entries: u64,
     /// Inserts per remaining-horizon value; sums to `inserts`.
@@ -81,7 +79,6 @@ pub struct Position {
     failed_hits: Cell<u64>,
     misses: Cell<u64>,
     inserts: Cell<u64>,
-    insert_skips: Cell<u64>,
     nodes: Cell<u64>,
     /// Mirrors the `nodes` counter for readers on other threads. Published
     /// every `NODE_PUBLISH_INTERVAL` nodes rather than on every node, because
@@ -96,10 +93,6 @@ pub struct Position {
     published_total: [Arc<AtomicU64>; PROGRESS_PLIES],
     peak_entries: Cell<u64>,
     horizon_inserts: [Cell<u64>; HORIZON_BUCKETS],
-    /// Nodes whose remaining horizon is below this value are not memoised.
-    /// The default of 1 inserts every non-terminal node, reproducing the
-    /// unfiltered table; raising it trades memory for recomputation.
-    min_cache_horizon: usize,
     memo_mb: Option<usize>,
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
@@ -111,6 +104,18 @@ pub struct Position {
     /// calls sit in the move loop at ply 0 only, so the overhead is a few
     /// dozen `Instant::now` calls per depth.
     profile_root: bool,
+    /// Cleared to stop the search. Shared so an external `stop` can clear it
+    /// from another thread. Always present so the hot-path check is a single
+    /// relaxed load with no `Option` branch.
+    running: Arc<AtomicBool>,
+    /// Wall-clock deadline, checked only at node-publish boundaries, so a
+    /// budget costs one clock read per `NODE_PUBLISH_INTERVAL` nodes rather
+    /// than a thread.
+    deadline: Option<Instant>,
+    /// Set when a node actually returned early because the search was stopped.
+    /// Distinct from `running` being false: a deadline that expires after the
+    /// search has already finished truncates nothing.
+    aborted: Cell<bool>,
 }
 
 impl Position {
@@ -143,30 +148,18 @@ impl Position {
             failed_hits: Cell::new(0),
             misses: Cell::new(0),
             inserts: Cell::new(0),
-            insert_skips: Cell::new(0),
             nodes: Cell::new(0),
             published_nodes: Arc::new(AtomicU64::new(0)),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
-            min_cache_horizon: 1,
             memo_mb: None,
             forced: false,
             root_profile: std::cell::RefCell::new(Vec::new()),
             profile_root: false,
+            running: Arc::new(AtomicBool::new(true)),
+            deadline: None,
+            aborted: Cell::new(false),
         }
-    }
-
-    /// Sets the minimum remaining horizon at which a node may be memoised.
-    ///
-    /// A node whose query horizon is below this value is not inserted, so the
-    /// table keeps only entries that answer questions more expensive than a
-    /// move generation to recompute. The default is 1, which inserts every
-    /// non-terminal node. Omitting an insert is always safe: a later miss
-    /// triggers a real search and returns the same answer, so no false fact can
-    /// enter the memo.
-    pub fn with_min_cache_horizon(mut self, horizon: usize) -> Self {
-        self.min_cache_horizon = horizon;
-        self
     }
 
     /// Sets the transposition table to a fixed-size table of `mb` megabytes.
@@ -192,6 +185,25 @@ impl Position {
     pub fn with_forced(mut self) -> Self {
         self.forced = true;
         self
+    }
+
+    /// Shares an external stop flag. Clearing it stops the search.
+    pub fn with_stop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.running = flag;
+        self
+    }
+
+    /// Stops the search once `budget` has elapsed.
+    pub fn with_time_budget(mut self, budget: Duration) -> Self {
+        self.deadline = Some(Instant::now() + budget);
+        self
+    }
+
+    /// True when the search ended because it was stopped rather than because
+    /// the horizon was exhausted. A truncated search proves nothing about the
+    /// absence of a mate; it may still have proven one at a completed depth.
+    pub fn was_truncated(&self) -> bool {
+        self.aborted.get()
     }
 
     /// Enables per-root-move timing, readable afterwards with [`Position::root_profile`].
@@ -231,7 +243,6 @@ impl Position {
             failed_hits: self.failed_hits.get(),
             misses: self.misses.get(),
             inserts: self.inserts.get(),
-            insert_skips: self.insert_skips.get(),
             peak_entries: self.peak_entries.get(),
             horizon_inserts,
             table_mb: self.memo_mb.unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
@@ -399,6 +410,10 @@ impl Position {
         // Callers outside the progress-reporting search pass `UNTRACKED_PLY`,
         // so the ply alone decides whether this node reports progress.
         let tracked = ply < PROGRESS_PLIES;
+        if !self.running.load(Ordering::Relaxed) {
+            self.aborted.set(true);
+            return None;
+        }
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
             GameStatus::Drawn => return None,
@@ -414,6 +429,11 @@ impl Position {
         // Relaxed: single writer, monotonic counter, no other state depends on ordering.
         if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
             self.published_nodes.store(nodes, Ordering::Relaxed);
+            if let Some(deadline) = self.deadline {
+                if Instant::now() >= deadline {
+                    self.running.store(false, Ordering::Relaxed);
+                }
+            }
         }
         let key = board.hash();
         self.probes.set(self.probes.get() + 1);
@@ -552,11 +572,6 @@ impl Position {
             }
         };
 
-        if remaining < self.min_cache_horizon {
-            self.insert_skips.set(self.insert_skips.get() + 1);
-            return result;
-        }
-
         let existing = cache.get(key);
         let entry = match existing {
             Some(mut e) => {
@@ -580,10 +595,15 @@ impl Position {
                 },
             },
         };
-        self.inserts.set(self.inserts.get() + 1);
-        let bucket = remaining.min(HORIZON_BUCKETS - 1);
-        self.horizon_inserts[bucket].set(self.horizon_inserts[bucket].get() + 1);
-        cache.insert(key, entry, remaining);
+        // Safe by invariant I3: omitting an insert costs a re-search and never
+        // a wrong answer, whereas inserting here would record a false
+        // `failed_depth` for a node abandoned mid-search.
+        if !self.aborted.get() {
+            self.inserts.set(self.inserts.get() + 1);
+            let bucket = remaining.min(HORIZON_BUCKETS - 1);
+            self.horizon_inserts[bucket].set(self.horizon_inserts[bucket].get() + 1);
+            cache.insert(key, entry, remaining);
+        }
         result
     }
 
@@ -669,6 +689,9 @@ impl Position {
             if let Some(v) = result {
                 return Some(v);
             }
+            if self.aborted.get() {
+                break;
+            }
         }
         None
     }
@@ -686,8 +709,30 @@ impl Position {
     /// distance at all is taken. The line ends when the distance reaches 0,
     /// which is checkmate.
     pub fn principal_variation(&self) -> Option<Vec<Move>> {
+        self.principal_variation_impl(None)
+    }
+
+    /// As [`Position::principal_variation`], reporting each completed depth.
+    ///
+    /// The callback lets a caller emit progress during the search — a UCI
+    /// `go infinite` is useless to a GUI without per-depth `info` lines.
+    pub fn principal_variation_with_progress(
+        &self,
+        mut on_progress: impl FnMut(ProgressEvent),
+    ) -> Option<Vec<Move>> {
+        self.principal_variation_impl(Some(&mut on_progress))
+    }
+
+    fn principal_variation_impl(
+        &self,
+        mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
+    ) -> Option<Vec<Move>> {
         let mut cache = self.memo_for();
-        let root_distance = self.search_distance(&mut cache)?;
+        let root_distance = match on_progress.as_mut() {
+            Some(cb) => self.search_distance_with_progress(&mut cache, Some(cb)),
+            None => self.search_distance_with_progress(&mut cache, None),
+        };
+        let root_distance = root_distance?;
         let mut line = Vec::new();
         let mut board = self.board.clone();
         let mut distance = root_distance;
@@ -904,16 +949,6 @@ mod tests {
     fn mate_distance_is_none_below_true_distance() {
         let p = Position::new(MATE_IN_2_FEN.to_string(), 1);
         assert_eq!(p.mate_distance(), None);
-    }
-
-    /// Omitting shallow inserts must not change the answer: the skipped nodes
-    /// are re-searched on the next miss, and the distance is still exact.
-    #[test]
-    fn min_cache_horizon_skips_inserts_without_changing_distance() {
-        let p = Position::new(MATE_IN_2_FEN.to_string(), 3).with_min_cache_horizon(3);
-        assert_eq!(p.mate_distance(), Some(3));
-        assert!(p.insert_skips.get() > 0);
-        assert!(p.inserts.get() < p.misses.get());
     }
 
     #[test]
@@ -1159,5 +1194,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A budget of zero stops the search almost immediately, and the result must
+    /// be reported as truncated rather than as an absence of mate.
+    #[test]
+    fn an_expired_budget_truncates_rather_than_claiming_no_mate() {
+        let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
+        let p = Position::new(fen.to_string(), 13).with_time_budget(Duration::from_millis(1));
+        let _ = p.mate_distance();
+        assert!(p.was_truncated(), "a 1 ms budget on a 9 s search must truncate");
+    }
+
+    /// The mechanism must be completely inert when no budget and no flag are set.
+    #[test]
+    fn an_unbudgeted_search_is_never_truncated() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1);
+        assert_eq!(p.mate_distance(), Some(1));
+        assert!(!p.was_truncated());
+    }
+
+    /// An external flag cleared before the search starts stops it at the root.
+    #[test]
+    fn a_cleared_flag_stops_the_search_immediately() {
+        let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
+        let flag = Arc::new(AtomicBool::new(false));
+        let p = Position::new(fen.to_string(), 13).with_stop_flag(flag);
+        assert_eq!(p.mate_distance(), None);
+        assert!(p.was_truncated());
+    }
+
+    /// THE IMPORTANT ONE. A truncated search must not leave false facts behind.
+    /// A separate, unbudgeted `Position` on the same FEN must reach the same
+    /// answer it would have reached with no truncated run having happened.
+    ///
+    /// The memo is per-search today, so this test cannot observe cross-Position
+    /// poisoning; it is the shape of the assertion that matters — it will
+    /// strengthen automatically once tables are shared.
+    #[test]
+    fn truncation_does_not_poison_a_later_search() {
+        let fen = "8/4k3/7R/R7/8/8/8/K7 w - - 0 1";
+        let truncated = Position::new(fen.to_string(), 5).with_time_budget(Duration::from_nanos(1));
+        let _ = truncated.mate_distance();
+        let clean = Position::new(fen.to_string(), 5);
+        assert_eq!(clean.mate_distance(), Some(3), "mate in 2 is 3 plies");
+    }
+
+    #[test]
+    fn principal_variation_with_progress_matches_the_plain_form() {
+        let fen = "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1";
+        let plain = Position::new(fen.to_string(), 7).principal_variation();
+        let mut depths = Vec::new();
+        let reported = Position::new(fen.to_string(), 7)
+            .principal_variation_with_progress(|e| {
+                if let ProgressEvent::DepthFinished { depth, .. } = e {
+                    depths.push(depth);
+                }
+            });
+        assert_eq!(plain, reported, "the two forms must return the same line");
+        assert!(!depths.is_empty(), "at least one depth should be reported");
     }
 }

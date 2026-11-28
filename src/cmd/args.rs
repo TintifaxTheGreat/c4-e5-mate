@@ -27,10 +27,10 @@ pub(crate) struct FenOptions {
     pub(crate) out: Option<PathBuf>,
     pub(crate) no_progress: bool,
     pub(crate) stats: bool,
-    pub(crate) min_cache_horizon: usize,
     pub(crate) memo_mb: Option<usize>,
     pub(crate) forced: bool,
     pub(crate) profile_root: bool,
+    pub(crate) max_time: Option<f64>,
 }
 
 pub(crate) struct EpdOptions {
@@ -38,13 +38,16 @@ pub(crate) struct EpdOptions {
     pub(crate) max_mate: i32,
     pub(crate) limit: Option<usize>,
     pub(crate) verbose: bool,
+    pub(crate) max_time: Option<f64>,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced] [--profile-root]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS]"
     );
-    eprintln!("       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]");
+    eprintln!(
+        "       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS]"
+    );
     std::process::exit(2);
 }
 
@@ -69,10 +72,10 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut out: Option<PathBuf> = None;
     let mut no_progress = false;
     let mut stats = false;
-    let mut min_cache_horizon: Option<usize> = None;
     let mut memo_mb: Option<usize> = None;
     let mut forced = false;
     let mut profile_root = false;
+    let mut max_time: Option<f64> = None;
     let mut epd_file: Option<String> = None;
     let mut max_mate: Option<i32> = None;
     let mut limit: Option<usize> = None;
@@ -140,21 +143,6 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 }
                 stats = true;
             }
-            "--min-cache-horizon" => {
-                let value = args
-                    .next()
-                    .ok_or_else(|| "missing value for --min-cache-horizon".to_string())?;
-                if epd_file.is_some() {
-                    return Err(
-                        "--min-cache-horizon belongs to --fen mode, not --epd mode".to_string()
-                    );
-                }
-                min_cache_horizon = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("invalid --min-cache-horizon: {}", value))?,
-                );
-            }
             "--memo-mb" => {
                 let value = args
                     .next()
@@ -181,6 +169,18 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                     );
                 }
                 profile_root = true;
+            }
+            "--max-time" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing value for --max-time".to_string())?;
+                let secs = value
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --max-time: {}", value))?;
+                if secs <= 0.0 {
+                    return Err(format!("--max-time must be positive, got {}", value));
+                }
+                max_time = Some(secs);
             }
             "--epd" => {
                 let value = args
@@ -238,10 +238,10 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 out,
                 no_progress,
                 stats,
-                min_cache_horizon: min_cache_horizon.unwrap_or(1),
                 memo_mb,
                 forced,
                 profile_root,
+                max_time,
             };
             run_fen_mode(&opts);
         })),
@@ -251,6 +251,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 max_mate: max_mate.unwrap_or(4),
                 limit,
                 verbose,
+                max_time,
             };
             run_epd_mode(&opts);
         })),

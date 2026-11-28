@@ -1,12 +1,26 @@
 use c4_e5_mate::mate_finder::constants::DEFAULT_MAX_PLY;
 use c4_e5_mate::mate_finder::fen::normalise;
-use c4_e5_mate::mate_finder::position::Position;
+use c4_e5_mate::mate_finder::position::{Position, ProgressEvent};
 use cozy_chess::{util, Board};
 use log::{error, info};
 use std::{
     io::stdin,
     str::{FromStr, SplitWhitespace},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
+    time::Instant,
 };
+
+/// Stands in for "no depth limit" when a search is bounded by time instead.
+/// 999 plies is unreachable in practice because the search cost grows roughly
+/// an order of magnitude per depth. It is odd, which `Position::new` asserts.
+/// 999 recursion frames is a few hundred kilobytes, well inside the 8 MB stack.
+const UCI_TIME_BOUNDED_PLY: usize = 999;
+
+/// A bare `go` should strictly search until `stop`, which cannot be honoured
+/// while the loop is synchronous, so a default budget is applied instead —
+/// hanging a GUI being the worse failure.
+const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
 
 /// A UCI interface for a chess GUI.
 ///
@@ -15,6 +29,18 @@ use std::{
 pub struct Uci {
     board: Board,
     max_ply: usize,
+    budget_ms: Option<u64>,
+    /// Transposition table size in megabytes, from `setoption name Hash`.
+    /// `None` uses the automatic default derived from the L3 cache size.
+    hash_mb: Option<usize>,
+    /// The running search, if any. The thread owns output and prints its own
+    /// `bestmove`; the main loop only clears the flag and joins.
+    search: Option<RunningSearch>,
+}
+
+struct RunningSearch {
+    stop: Arc<AtomicBool>,
+    join: std::thread::JoinHandle<()>,
 }
 
 impl Uci {
@@ -23,6 +49,9 @@ impl Uci {
         Self {
             board: Board::default(),
             max_ply: DEFAULT_MAX_PLY,
+            budget_ms: None,
+            hash_mb: None,
+            search: None,
         }
     }
 
@@ -47,14 +76,14 @@ impl Uci {
                             self.send_uci_ok();
                         }
                         "isready" => self.send_ready_ok(),
+                        "setoption" => self.setoption(args),
                         "position" => self.position(args),
                         "go" => self.go(args),
-                        "stop" => {
-                            self.send_string(
-                                "info string search is not interruptible; it runs to completion",
-                            );
+                        "stop" => self.stop(),
+                        "quit" => {
+                            self.stop();
+                            return;
                         }
-                        "quit" => return,
                         _ => continue,
                     }
                 }
@@ -116,8 +145,12 @@ impl Uci {
 
     /// UCI `go` command.
     fn go(&mut self, mut args: SplitWhitespace) {
+        self.stop();
+
         let mut mate_ply: Option<usize> = None;
         let mut depth_ply: Option<usize> = None;
+        let mut movetime_ms: Option<u64> = None;
+        let mut infinite = false;
 
         while let Some(cmd) = args.next() {
             match cmd {
@@ -143,7 +176,16 @@ impl Uci {
                         error!("Invalid depth value");
                     }
                 }
-                "wtime" | "btime" | "winc" | "binc" | "movestogo" | "movetime" | "nodes"
+                "movetime" => {
+                    movetime_ms = args.next().and_then(|s| s.parse::<u64>().ok());
+                    if movetime_ms.is_none() {
+                        error!("Invalid movetime value");
+                    }
+                }
+                "infinite" => {
+                    infinite = true;
+                }
+                "wtime" | "btime" | "winc" | "binc" | "movestogo" | "nodes"
                 | "searchmoves" | "ponder" => {
                     args.next();
                 }
@@ -151,43 +193,105 @@ impl Uci {
             }
         }
 
-        let ply = mate_ply.or(depth_ply).unwrap_or(DEFAULT_MAX_PLY);
+        // An explicit mate or depth limit bounds the search by horizon. Otherwise
+        // it is bounded by time, so the horizon must not be the limiting factor.
+        let (ply, budget_ms) = if infinite {
+            (UCI_TIME_BOUNDED_PLY, None)
+        } else {
+            match (mate_ply.or(depth_ply), movetime_ms) {
+                (Some(ply), budget) => (ply, budget),
+                (None, Some(ms)) => (UCI_TIME_BOUNDED_PLY, Some(ms)),
+                (None, None) => (UCI_TIME_BOUNDED_PLY, Some(UCI_DEFAULT_MOVETIME_MS)),
+            }
+        };
         self.max_ply = ply;
-        self.search();
+        self.budget_ms = budget_ms;
+        self.start_search();
     }
 
-    /// Runs the mate search on the current board and reports the result.
-    fn search(&self) {
+    /// Spawns the search on its own thread so `stop` can be read while it runs.
+    fn start_search(&mut self) {
         let fen = self.board.to_string();
-        let position = Position::new(fen, self.max_ply);
+        let board = self.board.clone();
+        let max_ply = self.max_ply;
+        let budget_ms = self.budget_ms;
 
-        match position.principal_variation() {
-            Some(pv) => {
-                let plies = pv.len();
-                let mate_n = plies.div_ceil(2);
-                let mut moves_str = String::new();
-                let mut board = self.board.clone();
-                for m in &pv {
-                    let uci = format!("{}", util::display_uci_move(&board, *m));
-                    if !moves_str.is_empty() {
-                        moves_str.push(' ');
+        let stop = Arc::new(AtomicBool::new(true));
+        let mut position = Position::new(fen, max_ply).with_stop_flag(Arc::clone(&stop));
+        if let Some(mb) = self.hash_mb {
+            position = position.with_memo_mb(mb);
+        }
+        if let Some(ms) = budget_ms {
+            position = position.with_time_budget(std::time::Duration::from_millis(ms));
+        }
+        let node_counter = Arc::clone(&position.node_counter());
+        let started = Instant::now();
+
+        let stop_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let pv = position.principal_variation_with_progress(|event| {
+                if let ProgressEvent::DepthFinished { depth, .. } = event {
+                    // A DepthFinished event can describe an aborted depth: the
+                    // driver emits it unconditionally at each boundary, so the
+                    // stop flag is the authority on whether the figure means anything.
+                    if !stop_clone.load(Ordering::Relaxed) {
+                        return;
                     }
-                    moves_str.push_str(&uci);
-                    board.play_unchecked(*m);
+                    let nodes = node_counter.load(Ordering::Relaxed);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let nps = (nodes * 1000).checked_div(elapsed_ms).unwrap_or(0);
+                    write_uci_line(&format!(
+                        "info depth {depth} nodes {nodes} nps {nps} time {elapsed_ms}"
+                    ));
                 }
-                self.send_string(&format!(
-                    "info depth {plies} score mate {mate_n} pv {moves_str}"
-                ));
-                let first_uci = format!("{}", util::display_uci_move(&self.board, pv[0]));
-                self.send_string(&format!("bestmove {first_uci}"));
+            });
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let nodes = node_counter.load(Ordering::Relaxed);
+            let nps = (nodes * 1000).checked_div(elapsed_ms).unwrap_or(0);
+
+            match pv {
+                Some(pv) => {
+                    let plies = pv.len();
+                    let mate_n = plies.div_ceil(2);
+                    let mut moves_str = String::new();
+                    let mut b = board.clone();
+                    for m in &pv {
+                        let uci = format!("{}", util::display_uci_move(&b, *m));
+                        if !moves_str.is_empty() {
+                            moves_str.push(' ');
+                        }
+                        moves_str.push_str(&uci);
+                        b.play_unchecked(*m);
+                    }
+                    write_uci_line(&format!(
+                        "info depth {plies} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}"
+                    ));
+                    let first_uci = format!("{}", util::display_uci_move(&board, pv[0]));
+                    write_uci_line(&format!("bestmove {first_uci}"));
+                }
+                None => {
+                    if position.was_truncated() {
+                        write_uci_line(&format!(
+                            "info string search truncated after {elapsed_ms} ms; no proof either way"
+                        ));
+                    } else {
+                        write_uci_line(&format!(
+                            "info string no forced mate within {max_ply} plies"
+                        ));
+                    }
+                    write_uci_line("bestmove 0000");
+                }
             }
-            None => {
-                self.send_string(&format!(
-                    "info string no forced mate within {} plies",
-                    self.max_ply
-                ));
-                self.send_string("bestmove 0000");
-            }
+        });
+
+        self.search = Some(RunningSearch { stop, join: handle });
+    }
+
+    /// Stops the running search, if any, and joins the thread.
+    fn stop(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.stop.store(false, Ordering::Relaxed);
+            let _ = search.join.join();
         }
     }
 
@@ -197,9 +301,16 @@ impl Uci {
         self.send_string("id author Eugen Lindorfer");
     }
 
-    /// Sends a placeholder option line.
+    /// Declares the options a GUI may set.
     fn send_options(&self) {
-        self.send_string("option");
+        // GUI convention assumes a bigger hash is better, but for this engine
+        // it is not: 16 MB beat 256 MB on both time and memory on every
+        // position measured, because the workload is memory-latency-bound and
+        // L3 residency dominates capacity.
+        self.send_string(&format!(
+            "option name Hash type spin default {} min 1 max 1024",
+            c4_e5_mate::mate_finder::memo::default_memo_mb()
+        ));
     }
 
     /// Sends `uciok`.
@@ -212,11 +323,49 @@ impl Uci {
         self.send_string("readyok");
     }
 
+    /// UCI `setoption` command.
+    fn setoption(&mut self, mut args: SplitWhitespace) {
+        // Tolerant parse: skip the literal `name`, read the id, skip the
+        // literal `value`, read the value. Unknown names are ignored silently.
+        let name = match args.next() {
+            Some("name") => args.next(),
+            _ => return,
+        };
+        let name = match name {
+            Some(n) => n.to_string(),
+            None => return,
+        };
+        if args.next().is_some() {
+            // skip the literal `value`
+        }
+        let value = args.next();
+
+        if name.eq_ignore_ascii_case("Hash") {
+            match value.and_then(|v| v.parse::<usize>().ok()) {
+                Some(mb) if (1..=1024).contains(&mb) => {
+                    self.hash_mb = Some(mb);
+                }
+                _ => {
+                    self.send_string("info string Hash must be between 1 and 1024");
+                }
+            }
+        }
+    }
+
     /// Outputs and logs a string.
     fn send_string(&self, s: &str) {
-        println!("{s}");
+        write_uci_line(s);
         info!("|   {s}");
     }
+}
+
+/// Writes a single line to stdout, locking for the whole line so that output
+/// from the search thread and the main loop cannot interleave.
+fn write_uci_line(s: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{s}");
+    let _ = out.flush();
 }
 
 impl Default for Uci {
@@ -338,5 +487,11 @@ mod tests {
         let position = Position::new(NO_MATE_FEN.to_string(), 3);
         let pv = position.principal_variation();
         assert!(pv.is_none());
+    }
+
+    #[test]
+    fn position_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Position>();
     }
 }

@@ -11,11 +11,13 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
 
     let mut solved = 0usize;
     let mut failed = 0usize;
+    let mut truncated = 0usize;
     let mut skipped_deep = 0usize;
     let mut unsupported_negative = 0usize;
     let mut no_bm = 0usize;
     let mut pv_unresolved = 0usize;
     let mut attempted = 0usize;
+    let mut total_nodes = 0u64;
     let started = time::Instant::now();
 
     for entry in &entries {
@@ -40,6 +42,10 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
         let n = mate_in as usize;
         let max_ply = 2 * n - 1;
         let position = Position::new(entry.fen.clone(), max_ply);
+        let position = match opts.max_time {
+            Some(secs) => position.with_time_budget(std::time::Duration::from_secs_f64(secs)),
+            None => position,
+        };
         let expected = 2 * n - 1;
         let (distance, pv_ok) = if entry.pv.is_empty() {
             (position.mate_distance(), true)
@@ -54,6 +60,19 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
                 Some(resolved) => position.check_line(&resolved),
             }
         };
+        // The node total is work done, not work that produced an answer, so it
+        // includes failed and truncated positions. It is deterministic where
+        // wall time is not, so it is the figure a corpus regression gate can
+        // assert on.
+        total_nodes += position.stats().nodes;
+        // A truncated position produced no answer, so it is neither solved nor
+        // failed: absence of evidence is not evidence of absence. The three
+        // counters (solved, failed, truncated) together account for every
+        // attempted entry that was not pv_unresolved.
+        if position.was_truncated() {
+            truncated += 1;
+            continue;
+        }
         let distance_ok = distance == Some(expected);
         if distance_ok && pv_ok {
             solved += 1;
@@ -69,9 +88,10 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
     }
 
     let elapsed = started.elapsed();
+    let nps = total_nodes as f64 / elapsed.as_secs_f64();
     println!(
-        "solved: {}  failed: {}  skipped_deep: {}  unsupported_negative: {}  no_bm: {}  pv_unresolved: {}  parse_errors: {}",
-        solved, failed, skipped_deep, unsupported_negative, no_bm, pv_unresolved, parse_errors
+        "solved: {}  failed: {}  truncated: {}  skipped_deep: {}  unsupported_negative: {}  no_bm: {}  pv_unresolved: {}  parse_errors: {}  nodes: {}  nps: {}",
+        solved, failed, truncated, skipped_deep, unsupported_negative, no_bm, pv_unresolved, parse_errors, total_nodes, nps as u64
     );
     println!("elapsed: {:?}", elapsed);
     if failed > 0 || (solved == 0 && parse_errors > 0) {
