@@ -733,17 +733,64 @@ impl Position {
             None => self.search_distance_with_progress(&mut cache, None),
         };
         let root_distance = root_distance?;
+        // Root is an alpha node.
+        self.walk_pv(&mut cache, &self.board, root_distance, true)
+    }
+
+    /// The principal variation beginning with `first`, or `None` if that move
+    /// does not achieve the position's minimum mate distance.
+    ///
+    /// Used for UCI `MultiPV`: every optimal root move needs its own line, and
+    /// they all carry the same score, because every move listed is equally
+    /// optimal. Each call performs its own search so that the public API does
+    /// not expose the crate-private memo type; the cost is one search per
+    /// root move rather than sharing a warm cache, which is acceptable because
+    /// `MultiPV` applies to a handful of optimal moves on a position where a
+    /// mate has already been found quickly.
+    pub fn principal_variation_from(&self, first: Move) -> Option<Vec<Move>> {
+        let mut cache = self.memo_for();
+        let root_distance = self.search_distance_with_progress(&mut cache, None)?;
+        let mut child = self.board.clone();
+        child.play_unchecked(first);
+        if self.forced && child.checkers().is_empty() {
+            return None;
+        }
+        let memoised = cache
+            .get(child.hash())
+            .and_then(|entry| entry.exact)
+            .map(|exact| exact as usize);
+        let value = match memoised {
+            Some(v) => Some(v),
+            None => self.eval_node(&child, false, root_distance - 1, &mut cache, UNTRACKED_PLY),
+        };
+        if value != Some(root_distance - 1) {
+            return None;
+        }
+        let mut line = vec![first];
+        // After playing `first` the node is a defender node.
+        let rest = self.walk_pv(&mut cache, &child, root_distance - 1, false)?;
+        line.extend(rest);
+        Some(line)
+    }
+
+    fn walk_pv(
+        &self,
+        cache: &mut Memo,
+        start_board: &Board,
+        start_distance: usize,
+        start_is_alpha: bool,
+    ) -> Option<Vec<Move>> {
         let mut line = Vec::new();
-        let mut board = self.board.clone();
-        let mut distance = root_distance;
-        let mut is_alpha = true;
+        let mut board = start_board.clone();
+        let mut distance = start_distance;
+        let mut is_alpha = start_is_alpha;
         while distance > 0 {
             let mut chosen: Option<(Move, Board, usize)> = None;
             if is_alpha && self.forced {
                 let masks = check_masks(&board);
                 board.generate_moves_for(masks.sources, |moves| {
                     for mv in moves {
-                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, cache) else {
                             continue;
                         };
                         chosen = Some((mv, child, value));
@@ -755,7 +802,7 @@ impl Position {
                     board.generate_moves_for(!masks.sources, |mut moves| {
                         moves.to &= masks.dests;
                         for mv in moves {
-                            let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                            let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, cache) else {
                                 continue;
                             };
                             chosen = Some((mv, child, value));
@@ -767,7 +814,7 @@ impl Position {
             } else {
                 board.generate_moves(|moves| {
                     for mv in moves {
-                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, cache) else {
                             continue;
                         };
                         if is_alpha {

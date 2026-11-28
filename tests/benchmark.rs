@@ -179,15 +179,14 @@ fn benchmark_slow() {
     }
 }
 
-/// Times the 111-entry `#1`-`#4` slice of `matetrackpv.epd`.
+/// Gates the 111-entry `#1`-`#4` slice of `matetrackpv.epd` on its node total.
 ///
-/// Reports only: an aggregate over 111 independent searches averages out
-/// per-run jitter, but machine drift scales every position together, so the
-/// total is still comparable only within a batch. Skips when the corpus is
-/// absent, since it lives outside the repository.
+/// The node total is deterministic, so it is asserted; wall time is only
+/// reported, since machine drift scales every position together. Skips when
+/// the corpus is absent, since it lives outside the repository.
 #[test]
 #[ignore]
-fn corpus_111_timing() {
+fn corpus_111() {
     const CORPUS: &str = "/home/eugen/work/python/matetrack/matetrackpv.epd";
     let path = std::path::Path::new(CORPUS);
     if !path.exists() {
@@ -219,4 +218,13 @@ fn corpus_111_timing() {
         started.elapsed().as_secs_f64()
     );
     assert_eq!(solved, slice.len(), "every #1-#4 entry should be solved");
+    assert_eq!(slice.len(), 111, "the #1-#4 slice should hold 111 entries");
+    assert_eq!(
+        nodes, 3_790_932,
+        "corpus node total changed. This is deterministic, so a change means the \
+         search changed. If that was intended, update this figure and say what changed."
+    );
+    // The --epd runner reports 3,814,805 for this same slice: it uses check_line
+    // for entries carrying PV data, while this test always uses mate_distance().
+    // Two different questions, two legitimate totals. Never compare them.
 }

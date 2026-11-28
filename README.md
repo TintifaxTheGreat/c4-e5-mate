@@ -280,6 +280,78 @@ the suite takes about 269 s instead of about 12 s, because the compute-bound
 search needs the optimizer to inline `cozy-chess`'s bitboard code. This is
 intentional; do not remove it.
 
+## Benchmarks
+
+`tests/benchmark.rs` asserts node counts for a small set of canonical positions
+and a corpus slice. The suite exists so that an unintended search change fails
+a test instead of needing to be noticed.
+
+### Running it
+
+```bash
+cargo test
+```
+
+runs the fast cases automatically, costing about 1.5 s. They assert node counts,
+so an unintended search change fails the build.
+
+```bash
+cargo test --release --test benchmark -- --ignored --nocapture
+```
+
+runs the slow cases and the corpus. Takes roughly a minute. Use `--release`: the
+dev profile is slower, mostly because `validate_check_gen` runs under
+`debug_assertions` and re-generates moves at every final-ply node to verify the
+superset argument.
+
+### Node counts are asserted; wall times are only reported
+
+This is the central design rule. Node counts are deterministic and
+machine-independent. Wall times on one machine drifted about 10% within an hour,
+which is larger than most effects worth chasing, so asserting them would make
+the suite flaky and it would end up ignored or deleted.
+
+### Three node-count figures exist, and all three are correct
+
+- The single-position baselines and the corpus figure of 3,790,932 are measured
+  through `mate_distance()`, the pure search.
+- The `--epd` runner reports 3,814,805 for the same slice, because it uses
+  `check_line` for entries carrying PV data.
+- The CLI's default `best` format is higher again on positions where a mate is
+  found, because it re-evaluates every root move afterwards to collect all
+  optimal moves — 183,764 extra nodes at the dense 13-ply case.
+
+Comparing any two of these is a mistake; each is only comparable with itself.
+
+### How to update a baseline
+
+When a change moves a node count intentionally: update the figure and the `note`
+field in the same commit, and say in the note what changed it. The note exists
+to stop a failing assertion being silently bumped — the number alone carries no
+evidence that the move was intended or in the right direction.
+
+### Node count is a tripwire, not a verdict
+
+The checks-first ordering change raised the dense 11-ply node count by 6% while
+making it about 10% faster, because it altered per-node cost. So a changed node
+count means "look at this", not "revert this".
+
+### Time budgets
+
+Each case carries a budget 5–10x its measured time. The budget exists because
+Rust's test harness has no per-test timeout, so a pathologically slow or
+hanging search would otherwise block `cargo test` forever. Truncation is checked
+before the node assertion, since a stopped search has a meaningless node count
+and reporting a mismatch would misdiagnose it. A separate test asserts no fast
+case exceeds half its budget, so budgets cannot silently drift too tight.
+
+### Corpus
+
+The 111-entry `#1`–`#4` slice of `matetrackpv.epd` is asserted at 3,790,932
+nodes with 111/111 solved. It lives outside the repository, at
+`/home/eugen/work/python/matetrack/`, so the test skips rather than fails when
+it is absent.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

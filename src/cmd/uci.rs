@@ -1,7 +1,7 @@
 use c4_e5_mate::mate_finder::constants::DEFAULT_MAX_PLY;
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::{Position, ProgressEvent};
-use cozy_chess::{util, Board};
+use cozy_chess::{util, Board, Move};
 use log::{error, info};
 use std::{
     io::stdin,
@@ -33,6 +33,9 @@ pub struct Uci {
     /// Transposition table size in megabytes, from `setoption name Hash`.
     /// `None` uses the automatic default derived from the L3 cache size.
     hash_mb: Option<usize>,
+    /// Number of lines to report per search, from `setoption name MultiPV`.
+    /// `1` is the default and produces a single principal variation.
+    multipv: usize,
     /// The running search, if any. The thread owns output and prints its own
     /// `bestmove`; the main loop only clears the flag and joins.
     search: Option<RunningSearch>,
@@ -51,6 +54,7 @@ impl Uci {
             max_ply: DEFAULT_MAX_PLY,
             budget_ms: None,
             hash_mb: None,
+            multipv: 1,
             search: None,
         }
     }
@@ -101,8 +105,10 @@ impl Uci {
                 }
                 "fen" => {
                     let mut fields = Vec::new();
+                    let mut saw_moves = false;
                     for s in args.by_ref() {
                         if s == "moves" {
+                            saw_moves = true;
                             break;
                         }
                         fields.push(s);
@@ -122,23 +128,35 @@ impl Uci {
                             return;
                         }
                     }
+                    if saw_moves {
+                        self.play_moves(&mut args);
+                        return;
+                    }
                 }
                 "moves" => {
-                    for move_str in args.by_ref() {
-                        match util::parse_uci_move(&self.board, move_str) {
-                            Ok(m) => {
-                                info!("Move: {move_str}");
-                                self.board.play_unchecked(m);
-                            }
-                            Err(_) => {
-                                error!("Illegal move: {move_str}");
-                                return;
-                            }
-                        }
-                    }
+                    self.play_moves(&mut args);
                     return;
                 }
                 _ => break,
+            }
+        }
+    }
+
+    /// Plays the remaining arguments as UCI moves on the current board.
+    ///
+    /// An illegal move is rejected without applying any later moves: the
+    /// position is left as it was before the illegal move, not advanced past it.
+    fn play_moves(&mut self, args: &mut SplitWhitespace) {
+        for move_str in args.by_ref() {
+            match util::parse_uci_move(&self.board, move_str) {
+                Ok(m) => {
+                    info!("Move: {move_str}");
+                    self.board.play_unchecked(m);
+                }
+                Err(_) => {
+                    error!("Illegal move: {move_str}");
+                    return;
+                }
             }
         }
     }
@@ -165,13 +183,16 @@ impl Uci {
                 "depth" => {
                     let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
                     if let Some(n) = n {
-                        if n % 2 == 0 {
+                        // The search ends on the mating side's move, so the
+                        // horizon must be odd. Round DOWN: a shallower search
+                        // is within what was asked for, a deeper one is not.
+                        let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
+                        if odd != n {
                             self.send_string(&format!(
-                                "info string depth {n} must be odd; ignoring"
+                                "info string depth {n} rounded down to {odd}; the search ends on the mating side's move"
                             ));
-                        } else {
-                            depth_ply = Some(n);
                         }
+                        depth_ply = Some(odd);
                     } else {
                         error!("Invalid depth value");
                     }
@@ -215,6 +236,7 @@ impl Uci {
         let board = self.board.clone();
         let max_ply = self.max_ply;
         let budget_ms = self.budget_ms;
+        let multipv = self.multipv;
 
         let stop = Arc::new(AtomicBool::new(true));
         let mut position = Position::new(fen, max_ply).with_stop_flag(Arc::clone(&stop));
@@ -229,7 +251,7 @@ impl Uci {
 
         let stop_clone = Arc::clone(&stop);
         let handle = std::thread::spawn(move || {
-            let pv = position.principal_variation_with_progress(|event| {
+            let on_progress = |event: ProgressEvent| {
                 if let ProgressEvent::DepthFinished { depth, .. } = event {
                     // A DepthFinished event can describe an aborted depth: the
                     // driver emits it unconditionally at each boundary, so the
@@ -244,30 +266,63 @@ impl Uci {
                         "info depth {depth} nodes {nodes} nps {nps} time {elapsed_ms}"
                     ));
                 }
-            });
+            };
+
+            let result = if multipv > 1 {
+                position.best_moves_with_progress(on_progress).map(|(distance, root_moves)| {
+                    let lines: Vec<Vec<Move>> = root_moves
+                        .iter()
+                        .filter_map(|&mv| position.principal_variation_from(mv))
+                        .collect();
+                    (distance, lines)
+                })
+            } else {
+                position.principal_variation_with_progress(on_progress).map(|pv| (pv.len(), vec![pv]))
+            };
+
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let nodes = node_counter.load(Ordering::Relaxed);
             let nps = (nodes * 1000).checked_div(elapsed_ms).unwrap_or(0);
 
-            match pv {
-                Some(pv) => {
-                    let plies = pv.len();
-                    let mate_n = plies.div_ceil(2);
-                    let mut moves_str = String::new();
-                    let mut b = board.clone();
-                    for m in &pv {
-                        let uci = format!("{}", util::display_uci_move(&b, *m));
-                        if !moves_str.is_empty() {
-                            moves_str.push(' ');
+            match result {
+                Some((distance, lines)) => {
+                    let mate_n = distance.div_ceil(2);
+                    let mut rendered: Vec<(String, Vec<Move>)> = lines
+                        .iter()
+                        .map(|pv| {
+                            let mut moves_str = String::new();
+                            let mut b = board.clone();
+                            for m in pv {
+                                let uci = format!("{}", util::display_uci_move(&b, *m));
+                                if !moves_str.is_empty() {
+                                    moves_str.push(' ');
+                                }
+                                moves_str.push_str(&uci);
+                                b.play_unchecked(*m);
+                            }
+                            (moves_str, pv.clone())
+                        })
+                        .collect();
+                    rendered.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (i, (moves_str, pv)) in rendered.iter().enumerate() {
+                        if multipv > 1 {
+                            write_uci_line(&format!(
+                                "info depth {distance} multipv {} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}",
+                                i + 1
+                            ));
+                        } else {
+                            write_uci_line(&format!(
+                                "info depth {distance} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}"
+                            ));
                         }
-                        moves_str.push_str(&uci);
-                        b.play_unchecked(*m);
+                        let _ = pv;
                     }
-                    write_uci_line(&format!(
-                        "info depth {plies} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}"
-                    ));
-                    let first_uci = format!("{}", util::display_uci_move(&board, pv[0]));
-                    write_uci_line(&format!("bestmove {first_uci}"));
+                    if let Some((_, first_pv)) = rendered.first() {
+                        let first_uci = format!("{}", util::display_uci_move(&board, first_pv[0]));
+                        write_uci_line(&format!("bestmove {first_uci}"));
+                    } else {
+                        write_uci_line("bestmove 0000");
+                    }
                 }
                 None => {
                     if position.was_truncated() {
@@ -311,6 +366,7 @@ impl Uci {
             "option name Hash type spin default {} min 1 max 1024",
             c4_e5_mate::mate_finder::memo::default_memo_mb()
         ));
+        self.send_string("option name MultiPV type spin default 1 min 1 max 218");
     }
 
     /// Sends `uciok`.
@@ -347,6 +403,15 @@ impl Uci {
                 }
                 _ => {
                     self.send_string("info string Hash must be between 1 and 1024");
+                }
+            }
+        } else if name.eq_ignore_ascii_case("MultiPV") {
+            match value.and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) if n >= 1 => {
+                    self.multipv = n.min(218);
+                }
+                _ => {
+                    self.send_string("info string MultiPV must be between 1 and 218");
                 }
             }
         }
@@ -395,9 +460,8 @@ mod tests {
                 }
                 "depth" => {
                     if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        if n % 2 == 1 {
-                            depth_ply = Some(n);
-                        }
+                        let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
+                        depth_ply = Some(odd);
                     }
                 }
                 _ => {
@@ -441,10 +505,45 @@ mod tests {
     }
 
     #[test]
-    fn depth_8_is_rejected() {
+    fn depth_8_rounds_down_to_7() {
         let (mate, depth) = parse_go_ply("go depth 8");
         assert_eq!(mate, None);
-        assert_eq!(depth, None);
+        assert_eq!(depth, Some(7));
+    }
+
+    #[test]
+    fn depth_24_rounds_down_to_23() {
+        let (mate, depth) = parse_go_ply("go depth 24");
+        assert_eq!(mate, None);
+        assert_eq!(depth, Some(23));
+    }
+
+    #[test]
+    fn depth_23_stays_23() {
+        let (mate, depth) = parse_go_ply("go depth 23");
+        assert_eq!(mate, None);
+        assert_eq!(depth, Some(23));
+    }
+
+    #[test]
+    fn depth_2_rounds_down_to_1() {
+        let (mate, depth) = parse_go_ply("go depth 2");
+        assert_eq!(mate, None);
+        assert_eq!(depth, Some(1));
+    }
+
+    #[test]
+    fn depth_1_stays_1() {
+        let (mate, depth) = parse_go_ply("go depth 1");
+        assert_eq!(mate, None);
+        assert_eq!(depth, Some(1));
+    }
+
+    #[test]
+    fn depth_0_rounds_up_to_1() {
+        let (mate, depth) = parse_go_ply("go depth 0");
+        assert_eq!(mate, None);
+        assert_eq!(depth, Some(1));
     }
 
     #[test]
