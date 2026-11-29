@@ -140,8 +140,8 @@ inserts, peak entry count, the table budget in megabytes, and peak
 resident memory in megabytes. It is only available in `--fen` mode.
 
 `table_mb` is a **budget, not consumption**. The table is allocated with zeroed
-pages that fault in lazily, so a shallow search reports a 16 MB budget beside a
-6 MB peak. Compare `table_mb` against `peak_rss_mb` to see how much of the
+pages that fault in lazily, so a shallow search reports a 256 MB budget beside a
+peak of a few megabytes. Compare `table_mb` against `peak_rss_mb` to see how much of the
 budget a position actually touched.
 
 ### `--memo-mb`: the transposition table
@@ -152,41 +152,48 @@ evicted. **Memory is therefore bounded by the allocation regardless of position
 complexity**, and the answer never depends on the table size — a smaller table
 simply recomputes more.
 
-The default is **half the L3 cache size** (read from sysfs), clamped to 4–256 MB
-and additionally capped at 40% of available memory. On a machine with 32 MiB of
-L3 that is 16 MB. The target is cache residency rather than capacity: this
-search is memory-latency-bound, so a table that fits in L3 makes every probe an
-L3 hit, and a bigger table costs **both** memory and time.
+The default is **256 MB**, reduced to 128 MB when the kernel reports
+transparent huge pages unavailable, and additionally capped at 40% of available
+memory with a floor of 16 MB. The figure does not depend on the hardware, which
+is deliberate: an earlier rule used half the L3 cache size, which would pick
+4 MB on an 8 MB-L3 laptop and 128 MB on a large server — a 32x spread driven by
+a number that does not predict what the search needs.
 
-That is worth stating plainly because it inverts the usual expectation. **A
-larger table always does less *work* and still takes *longer*.** Wall time
-(median of three) and peak RSS:
+**A larger table always does less work, and usually takes slightly longer.**
+Wall time and peak RSS, quiet machine, five alternating repetitions:
 
-| position | 4 MB | **16 MB (default)** | 64 MB | 256 MB |
-|---|---|---|---|---|
-| sparse K+R, 15 plies | 0.09 s / 8 MB | 0.10 s / 20 MB | 0.15 s / 68 MB | 0.26 s / 207 MB |
-| dense middlegame, 11 plies | 0.40 s / 8 MB | 0.43 s / 20 MB | 0.46 s / 68 MB | 0.60 s / 260 MB |
-| tactical, 11 plies | 2.81 s / 9 MB | **2.65 s / 20 MB** | 3.17 s / 68 MB | 3.31 s / 261 MB |
-| dense middlegame, 13 plies | 9.51 s / 9 MB | **8.93 s / 21 MB** | 10.33 s / 69 MB | 10.18 s / 261 MB |
-
-**On the two cases that take real time, 16 MB is the fastest size — both
-smaller and larger are worse.** Below it the table is too small and
-recomputation dominates; above it the table leaves L3 and every probe becomes a
-DRAM round trip. The sub-second rows favour 4 MB by a hair, but those margins
-are at the 0.01 s resolution of the timer and should not be read as a result.
-
-The node counts show how little capacity buys. At 13 plies:
-
-| `--memo-mb` | nodes | vs 16 MB |
+| position | 16 MB | 256 MB (default) |
 |---|---|---|
-| 4 | 51,822,356 | +15% work |
-| **16** | **45,060,574** | — |
-| 64 | 41,810,088 | −7% work, **+16% time** |
-| 256 | 37,903,353 | −16% work, **+14% time** |
+| sparse K+R, 15 plies | 0.08 s / 20 MB | 0.11 s / 260 MB |
+| dense middlegame, 11 plies | 0.29 s / 20 MB | 0.39 s / 260 MB |
+| tactical, 11 plies | 2.46 s / 20 MB | 2.86 s / 260 MB |
+| dense middlegame, 13 plies | 8.61 s / 21 MB | 9.24 s / 261 MB |
 
-A 256 MB table does 16% less work and takes 14% longer for twelve times the
-memory. **Leave the default alone unless you have measured a gain on your own
-position.**
+So why default to the slower size? **Because the penalty for being too big is
+bounded and the penalty for being too small is not.** Three positions from the
+15-ply-plus dense suite:
+
+| position | 16 MB | 256 MB |
+|---|---|---|
+| 15 plies, 18 pieces | 1.22 s / 8,094,969 nodes | 1.55 s / 8,029,378 nodes |
+| 15 plies, 18 pieces | 9.55 s / 62,716,094 nodes | 10.15 s / 51,201,235 nodes |
+| **19 plies, 17 pieces** | **69.9 s / 438,663,003 nodes** | **4.4 s / 19,836,207 nodes** |
+
+The last row is the whole argument: at 16 MB that position thrashes, searching
+twenty times the nodes and taking **16x longer**. The same position needs
+27.8 s at 64 MB and 9.6 s at 128 MB, so 256 MB is simply the first size at
+which it stops filling the table. Against that, the cost of the larger default
+is a predictable 7–16% on positions that were never in trouble.
+
+Practical advice, then: **if you are searching one dense position repeatedly and
+have measured it, `--memo-mb 16` is likely 7–16% faster.** If you are searching
+unknown positions, or anything deep, leave the default alone — the downside it
+protects you from is far larger than the margin it costs.
+
+Sizing is driven by capacity, not cache residency. Every position measured
+filled its table completely: `peak_entries` lands exactly on capacity even at
+256 MB, so there is no size at which the live set becomes cache-resident and
+nothing to be gained by aiming for one.
 
 Two details that otherwise look like bugs:
 
@@ -197,6 +204,14 @@ Two details that otherwise look like bugs:
   cannot change an answer.
 
 It is only available in `--fen` mode.
+
+Alpha nodes — the mating side's — try likely checking moves first. Once any
+mate is found the horizon narrows to `min_d - 1`, so finding a short mate early
+makes every later sibling cheap: worth **−27% nodes and −28% time** at 13 plies.
+The cost is two extra move-generation passes per node, which is **not** recovered
+when no mate exists inside the horizon, because narrowing never engages — a
+sparse no-mate search measured about **4% slower** (0.52 → 0.54 s). Accepted:
+the loss is sub-second and the gain is seconds.
 
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be
@@ -215,8 +230,9 @@ whole subtrees. Also unconditional.
 ## Performance and memory
 
 Measured on an AMD Ryzen 7 5700X (8 cores, 32 MiB L3) with 31 GB of RAM,
-release build, one position at a time, `--no-progress --stats`, default 16 MB
-table, wall times are medians of three runs.
+release build, one position at a time, `--no-progress --stats`, `--memo-mb 16`
+(the figures below predate the 256 MB default; see `--memo-mb` above for the
+effect of table size), wall times are medians of three runs.
 
 Dense middlegame,
 `7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1`:
@@ -244,10 +260,11 @@ merely reports times, and why `scripts/ab.sh` interleaves two builds rather
 than timing them in sequence.
 
 **Peak memory is essentially flat.** It is set by the table budget, not by the
-position, which is the point of a bounded table: a 13-ply dense search and a
-mate-in-1 both sit near 20 MB. The table saturates at 13 plies — 1,048,576
-entries is exactly the 16 MB capacity — and the search absorbs that by
-recomputing rather than by growing.
+position, which is the point of a bounded table: at `--memo-mb 16` a 13-ply
+dense search and a mate-in-1 both sit near 20 MB. The table saturates — at
+16 MB, 1,048,576 entries is exactly its capacity — and the search absorbs that
+by recomputing rather than by growing. Saturation is not peculiar to small
+tables: every position measured filled its table at 256 MB too.
 
 **Time is now the binding constraint, not memory.** Cost still grows steeply and
 unevenly with depth, and the growth factor itself grows: on a deep forced-mate

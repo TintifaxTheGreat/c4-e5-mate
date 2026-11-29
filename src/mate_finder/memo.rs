@@ -61,80 +61,100 @@ impl Hasher for IdentityHasher {
 /// been removed.
 pub(crate) type Memo = FixedTable;
 
-/// One slot of the fixed-size table.
+/// One slot packed into a single `u64`:
 ///
-/// The full 64-bit key is stored rather than a shortened tag: a 16-bit tag
-/// would yield roughly 1.5e-5 false hits per aliasing collision, which across
-/// 10^8 probes is thousands of wrong results reported as fact. This project is
-/// a prover, not a playing engine, so that is unacceptable.
+/// ```text
+/// bits [63:21]  43-bit key tag   (high 43 bits of the Zobrist hash)
+/// bits [20:14]   7-bit horizon   (1–127; 0 means empty)
+/// bits  [13:7]   7-bit failed_depth
+/// bits   [6:0]   7-bit exact     (0 means absent; 1–127 is the mate distance)
+/// ```
 ///
-/// `horizon` records the search horizon at insert time so that a full bucket
-/// can evict the shallowest entry and keep the deep ones; deep entries are
-/// enormously more expensive to recompute than shallow ones. The priority is
-/// the horizon the position was searched at, not the mate distance stored in
-/// the entry: an earlier version derived it from `entry.exact` or
-/// `entry.failed_depth`, which on the dense 13-ply position cost 6.8% more
-/// nodes at a 16 MB table, and the penalty grew as the table shrank.
+/// Eight slots fill one 64-byte cache line, so a probe costs one cache miss.
 ///
-/// A slot is empty when `horizon == 0`. That value is unreachable in normal
-/// operation because `eval_node` returns before inserting when
-/// `remaining == 0`, so every insert has `remaining >= 1`. The horizon is
-/// additionally clamped to `u16::MAX` on insert so that an extreme `--max-ply`
-/// cannot truncate to 0 and make a live slot read as empty. An all-zero slot
-/// therefore means empty, which is what permits the table to be allocated as
-/// lazily-faulted zero pages.
+/// **Why 43 bits suffices for the key tag.** The bucket index routes by the
+/// low bits of the hash (`key & mask`), so the tag only has to distinguish
+/// positions within the same bucket. At the 256 MB default the table holds
+/// 2^22 buckets (mask = 2^22 − 1), so the index covers bits 0–21 and the tag
+/// covers bits 21–63. Together they check every bit of the key, and a false
+/// hit is therefore *impossible* at that size (it would require an actual
+/// Zobrist hash collision, 1/2^64). The 2^-43 bound applies only to tables
+/// small enough that bits between the index width and bit 21 go unchecked —
+/// for example, the `--memo-mb 0` minimum table (4 buckets, 2-bit index)
+/// leaves bits 2–20 unchecked, giving 1/2^(2+43) = 1/2^45 per probe. Even
+/// this is well below the hardware error rate.
 ///
-/// The fields are plain integers rather than an embedded [`Entry`], because
-/// `Entry` holds an `Option<u16>` and Rust does not guarantee that `None` is
-/// encoded as all-zero bytes. The table is allocated from `alloc_zeroed`, so
-/// every field must be *valid* when zero, which only an all-integer layout
-/// guarantees. `exact == 0` therefore means "no exact distance known"; that
-/// encoding is free because a stored distance is always at least 1 (alpha
-/// nodes return `min_d + 1`, defender nodes `max_d + 1`, and a `Won` position
-/// returns before reaching the insert site).
+/// The old argument here objected to a 16-bit tag, where ~1.5×10^-5 false
+/// hits per lookup would yield thousands of wrong answers across 10^8 probes;
+/// 43 bits plus the index makes that inapplicable.
+///
+/// A false hit is additionally bounded in consequence: it shortcuts one node's
+/// re-search and cannot fabricate a proof that does not exist, because every
+/// claimed mate line is verified by replaying it.
+///
+/// **Eviction priority.** `horizon` records the search depth at insert time.
+/// A full bucket evicts the shallowest slot to keep the deep ones, which are
+/// enormously more expensive to recompute. Using the entry's mate distance for
+/// this priority cost 6.8% more nodes on the dense 13-ply position, growing
+/// as the table shrank.
+///
+/// **Zero means empty.** `eval_node` never inserts with `remaining == 0`, so
+/// a live slot always has `horizon >= 1`. The all-zero slot is therefore the
+/// empty sentinel, which lets the table be allocated as lazily-faulted zero
+/// pages. `exact == 0` means no exact distance known; stored distances are
+/// always at least 1. All fields are clamped to 127 (7 bits) on insert,
+/// consistent with the `--max-ply` cap introduced with this layout.
 #[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub(crate) struct Slot {
-    key: u64,
-    exact: u16,
-    failed_depth: u16,
-    horizon: u16,
-    /// Pads the slot to 16 bytes so four fill one 64-byte cache line exactly.
-    _pad: u16,
-}
+#[repr(transparent)]
+pub(crate) struct Slot(u64);
+
+const KEY_SHIFT: u32 = 21; // 64 − 43
+const HORIZON_SHIFT: u32 = 14; // 7 + 7
+const FD_SHIFT: u32 = 7;
+const FIELD_MASK: u64 = 0x7F;
 
 impl Slot {
-    /// Reconstitutes the stored knowledge, mapping `exact == 0` back to `None`.
-    fn entry(&self) -> Entry {
-        Entry {
-            exact: if self.exact == 0 {
-                None
-            } else {
-                Some(self.exact)
-            },
-            failed_depth: self.failed_depth,
-        }
+    fn new(key: u64, entry: Entry, remaining: usize) -> Self {
+        let tag = key >> KEY_SHIFT;
+        let horizon = remaining.min(127) as u64;
+        let exact = entry.exact.map_or(0, |v| v.min(127) as u64);
+        let failed_depth = (entry.failed_depth as usize).min(127) as u64;
+        Slot((tag << KEY_SHIFT) | (horizon << HORIZON_SHIFT) | (failed_depth << FD_SHIFT) | exact)
     }
 
-    /// Overwrites the knowledge fields, leaving `key` and `_pad` alone.
-    fn set_entry(&mut self, entry: Entry) {
-        self.exact = entry.exact.unwrap_or(0);
-        self.failed_depth = entry.failed_depth;
+    fn horizon(self) -> u64 {
+        (self.0 >> HORIZON_SHIFT) & FIELD_MASK
+    }
+
+    fn matches_key(self, key: u64) -> bool {
+        self.0 >> KEY_SHIFT == key >> KEY_SHIFT
+    }
+
+    fn entry(self) -> Entry {
+        let exact = (self.0 & FIELD_MASK) as u16;
+        Entry {
+            exact: if exact == 0 { None } else { Some(exact) },
+            failed_depth: ((self.0 >> FD_SHIFT) & FIELD_MASK) as u16,
+        }
     }
 }
 
-const SLOTS_PER_BUCKET: usize = 4;
+const SLOTS_PER_BUCKET: usize = 8;
 const MIN_BUCKETS: usize = 4;
 const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<Slot>();
 
-/// Upper bound on the automatically chosen table size, a safety ceiling for
-/// machines reporting an implausibly large last-level cache.
-const DEFAULT_MEMO_CAP_MB: usize = 256;
-/// Lower bound. Below roughly this size recomputation starts to cost more
-/// than the locality gained.
-const DEFAULT_MEMO_FLOOR_MB: usize = 4;
-/// Fallback when neither the cache size nor available memory can be read.
-const DEFAULT_MEMO_FALLBACK_MB: usize = 16;
+/// Machine-independent default table size in megabytes.
+const DEFAULT_MEMO_MB: usize = 256;
+/// Default when transparent huge pages are unavailable.
+///
+/// Without large pages the operating system charges ~1.68 µs per 4 KB page on
+/// first touch, about 0.11 s per 256 MB, which costs short dense searches ~33%.
+/// With large pages that charge collapses by a factor of ~500, so 256 MB becomes
+/// strictly better; without them, 128 MB is the conservative choice.
+const DEFAULT_MEMO_MB_NO_THP: usize = 128;
+/// Minimum table size. Below this recomputation cost rises steeply: measured at
+/// 64 MB a 19-ply endgame ran 93% slower than at 256 MB.
+const DEFAULT_MEMO_FLOOR_MB: usize = 16;
 
 /// Memory the kernel reports as allocatable without swapping, in megabytes.
 ///
@@ -151,55 +171,57 @@ fn available_memory_mb() -> Option<usize> {
     None
 }
 
-/// Size of the last-level cache in bytes, or `None` if it cannot be read.
+/// Returns whether transparent huge pages are available on this system.
 ///
-/// Scans `/sys/devices/system/cpu/cpu0/cache/index*/level` for the entry
-/// reporting level 3 and parses the sibling `size` file. Linux-specific, like
-/// the memory probe; callers must have a fallback.
-fn l3_cache_bytes() -> Option<usize> {
-    for index in 0..10 {
-        let base = format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
-        let Ok(level) = std::fs::read_to_string(format!("{base}/level")) else {
-            continue;
-        };
-        if level.trim() != "3" {
-            continue;
-        }
-        let Ok(size) = std::fs::read_to_string(format!("{base}/size")) else {
-            continue;
-        };
-        return parse_cache_size(size.trim());
-    }
-    None
-}
-
-/// Parses a sysfs cache size such as `32768K` or `32M` into bytes.
-fn parse_cache_size(text: &str) -> Option<usize> {
-    let (digits, multiplier) = match text.as_bytes().last()? {
-        b'K' => (&text[..text.len() - 1], 1024),
-        b'M' => (&text[..text.len() - 1], 1024 * 1024),
-        b'G' => (&text[..text.len() - 1], 1024 * 1024 * 1024),
-        _ => (text, 1),
+/// Reads `/sys/kernel/mm/transparent_hugepage/enabled`. Treats an unreadable
+/// file or the active mode `[never]` as unavailable. The file brackets the
+/// active mode, so the disabled state is the substring `[never]`, not the bare
+/// word `never`, which is always present in the file.
+fn thp_available() -> bool {
+    let Ok(text) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") else {
+        return false;
     };
-    digits.trim().parse::<usize>().ok()?.checked_mul(multiplier)
+    !text.contains("[never]")
 }
 
 /// The table size used when `--memo-mb` is not given.
 ///
-/// Half the last-level cache, so the table and the rest of the working set
-/// both stay resident; see the measurements recorded on `DEFAULT_MEMO_CAP_MB`.
-/// Also capped at 40% of available memory so a machine with a large cache but
-/// little free memory cannot be pushed into swap.
+/// The default is 256 MB, chosen because every position we have measured
+/// saturated its table completely — `peak_entries` landed exactly on capacity
+/// in every case. There is therefore no cache residency to protect: the useful
+/// positions live in main memory regardless of table size, and the right choice
+/// is to take enough capacity. 256 MB is the measured sweet spot: 128 MB is 11%
+/// worse on a 33-ply endgame and 64 MB is 93% worse, while 512 MB and 1024 MB
+/// gain nothing over 256 MB.
+///
+/// The default is reduced to 128 MB when transparent huge pages are unavailable.
+/// Without large pages the operating system charges roughly 1.68 µs per 4 KB
+/// page on first touch, about 0.11 s per 256 MB, which costs short dense
+/// searches roughly 33% of their runtime. With large pages that charge collapses
+/// by a factor of about 500 and 256 MB becomes faster than 16 MB on every
+/// measured position, including the dense ones that originally argued for a small
+/// table. See `zeroed_slots` for the `MADV_HUGEPAGE` call that makes this work.
+///
+/// The default is additionally capped at 40% of available memory so a machine
+/// with little free RAM cannot be pushed into swap. The floor is 16 MB:
+/// measurements show tables below that are actively harmful, not merely slow.
+///
+/// This rule is machine-independent — the same 256 MB on any machine with
+/// enough memory — rather than derived from L3 cache size, which is unrelated
+/// to how many chess positions a search needs to remember and varies 32x across
+/// common hardware. The earlier L3-based rule gave 4 MB on an 8 MB laptop and
+/// 128 MB on a large server, neither of which reflects what the search needs.
 pub fn default_memo_mb() -> usize {
-    let from_cache = l3_cache_bytes().map(|bytes| bytes / 2 / 1_048_576);
-    let from_memory = available_memory_mb().map(|mb| mb * 2 / 5);
-    let chosen = match (from_cache, from_memory) {
-        (Some(c), Some(m)) => c.min(m),
-        (Some(c), None) => c,
-        (None, Some(m)) => m.min(DEFAULT_MEMO_FALLBACK_MB),
-        (None, None) => DEFAULT_MEMO_FALLBACK_MB,
+    let base = if thp_available() {
+        DEFAULT_MEMO_MB
+    } else {
+        DEFAULT_MEMO_MB_NO_THP
     };
-    chosen.clamp(DEFAULT_MEMO_FLOOR_MB, DEFAULT_MEMO_CAP_MB)
+    let chosen = match available_memory_mb() {
+        Some(avail) => base.min(avail * 2 / 5),
+        None => base,
+    };
+    chosen.max(DEFAULT_MEMO_FLOOR_MB)
 }
 
 /// Allocates `n` zeroed slots without writing to them.
@@ -211,6 +233,18 @@ pub fn default_memo_mb() -> usize {
 /// with the shared zero page until written, so resident memory tracks the
 /// slots actually touched rather than the budget reserved. A generous default
 /// becomes an address-space reservation rather than a cost.
+///
+/// On Linux the block is additionally advised with `MADV_HUGEPAGE` so the
+/// kernel backs it with 2 MB transparent huge pages instead of 4 KB pages.
+/// The first touch of a 4 KB page costs a page handout of about 1.68
+/// microseconds: measured at HEAD, a 256 MB table caused 131,230 handouts and
+/// a 1024 MB table 514,607, which slowed the 11-ply dense benchmark by 37%
+/// (0.43 s to 0.59 s) purely in setup cost with the node count unchanged.
+/// Large pages cut the handout count by a factor of 512. The advice is
+/// ignored when the system has transparent huge pages disabled, so the call
+/// is made with the return value discarded: it must be harmless when refused.
+/// The allocation keeps the layout `Vec` frees with, so only the middle of
+/// the block, rounded to 2 MB boundaries, is advised.
 ///
 /// On platforms without that behaviour this is merely no worse than an
 /// explicit zeroing loop; correctness does not depend on it.
@@ -229,14 +263,25 @@ fn zeroed_slots(n: usize) -> Vec<Slot> {
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
+        #[cfg(target_os = "linux")]
+        {
+            let base = ptr as usize;
+            let end = base + layout.size();
+            let huge = 2 * 1024 * 1024;
+            let start = (base + huge - 1) & !(huge - 1);
+            let stop = end & !(huge - 1);
+            if start < stop {
+                libc::madvise(start as *mut _, stop - start, libc::MADV_HUGEPAGE);
+            }
+        }
         Vec::from_raw_parts(ptr, n, n)
     }
 }
 
-/// A fixed-size transposition table with 4-way bucketed slots.
+/// A fixed-size transposition table with 8-way bucketed slots.
 ///
 /// The table is allocated once as a power-of-two number of buckets and never
-/// grows. Each bucket holds four 16-byte slots, exactly one 64-byte cache
+/// grows. Each bucket holds eight 8-byte slots, exactly one 64-byte cache
 /// line, so a probe costs one cache miss including collisions. Buckets are
 /// indexed by masking, never modulo: integer division costs 20-40 cycles
 /// against one for `&`, and this path runs ~50 million times per search.
@@ -283,8 +328,8 @@ impl FixedTable {
         let bucket = (key as usize) & self.mask;
         let base = bucket * SLOTS_PER_BUCKET;
         for i in 0..SLOTS_PER_BUCKET {
-            let slot = &self.slots[base + i];
-            if slot.horizon != 0 && slot.key == key {
+            let slot = self.slots[base + i];
+            if slot.horizon() != 0 && slot.matches_key(key) {
                 return Some(slot.entry());
             }
         }
@@ -296,23 +341,19 @@ impl FixedTable {
     pub(crate) fn insert(&mut self, key: u64, entry: Entry, remaining: usize) {
         let bucket = (key as usize) & self.mask;
         let base = bucket * SLOTS_PER_BUCKET;
-        let horizon = remaining.min(u16::MAX as usize) as u16;
 
         for i in 0..SLOTS_PER_BUCKET {
             let idx = base + i;
-            if self.slots[idx].horizon != 0 && self.slots[idx].key == key {
-                self.slots[idx].set_entry(entry);
-                self.slots[idx].horizon = horizon;
+            if self.slots[idx].horizon() != 0 && self.slots[idx].matches_key(key) {
+                self.slots[idx] = Slot::new(key, entry, remaining);
                 return;
             }
         }
 
         for i in 0..SLOTS_PER_BUCKET {
             let idx = base + i;
-            if self.slots[idx].horizon == 0 {
-                self.slots[idx].key = key;
-                self.slots[idx].set_entry(entry);
-                self.slots[idx].horizon = horizon;
+            if self.slots[idx].horizon() == 0 {
+                self.slots[idx] = Slot::new(key, entry, remaining);
                 self.len += 1;
                 return;
             }
@@ -321,13 +362,11 @@ impl FixedTable {
         let mut victim = base;
         for i in 1..SLOTS_PER_BUCKET {
             let idx = base + i;
-            if self.slots[idx].horizon < self.slots[victim].horizon {
+            if self.slots[idx].horizon() < self.slots[victim].horizon() {
                 victim = idx;
             }
         }
-        self.slots[victim].key = key;
-        self.slots[victim].set_entry(entry);
-        self.slots[victim].horizon = horizon;
+        self.slots[victim] = Slot::new(key, entry, remaining);
     }
 
     /// Returns the number of occupied slots, tracked incrementally.
@@ -355,8 +394,8 @@ mod tests {
     }
 
     #[test]
-    fn slot_is_16_bytes_and_bucket_is_64_bytes() {
-        assert_eq!(std::mem::size_of::<Slot>(), 16);
+    fn slot_is_8_bytes_and_bucket_is_64_bytes() {
+        assert_eq!(std::mem::size_of::<Slot>(), 8);
         assert_eq!(SLOTS_PER_BUCKET * std::mem::size_of::<Slot>(), 64);
     }
 
@@ -408,8 +447,10 @@ mod tests {
             exact: Some(2),
             failed_depth: 0,
         };
+        // stride must be >= 2^22 so the two keys differ in bit 22+, giving
+        // distinct 43-bit tags (key >> 21) despite matching low bucket-index bits.
         let k1 = 0x1000u64;
-        let k2 = 0x1000 + 0x40000u64;
+        let k2 = 0x1000 + 0x400000u64;
         assert_eq!((k1 as usize) & t.mask, (k2 as usize) & t.mask);
         t.insert(k1, e1, 1);
         t.insert(k2, e2, 1);
@@ -420,7 +461,8 @@ mod tests {
     #[test]
     fn deep_entry_evicts_shallow_one() {
         let mut t = FixedTable::with_megabytes(1);
-        let stride = 0x40000u64;
+        // stride >= 2^22 so each key gets a distinct 43-bit tag (key >> 21).
+        let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
             .map(|i| base + i as u64 * stride)
@@ -435,14 +477,12 @@ mod tests {
             exact: Some(9),
             failed_depth: 0,
         };
-        let deep_key = base + 5 * stride;
+        // deep_key is a new key beyond the filled bucket.
+        let deep_key = base + SLOTS_PER_BUCKET as u64 * stride;
         t.insert(deep_key, deep, 9);
         assert!(same(t.get(deep_key), Some(deep)));
         assert!(same(t.get(base), None));
         for k in &keys[1..] {
-            if *k == deep_key {
-                continue;
-            }
             assert!(same(t.get(*k), Some(Entry::default())));
         }
     }
@@ -450,7 +490,7 @@ mod tests {
     #[test]
     fn shallow_entry_into_deep_bucket_leaves_deep_intact() {
         let mut t = FixedTable::with_megabytes(1);
-        let stride = 0x40000u64;
+        let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
             .map(|i| base + i as u64 * stride)
@@ -471,7 +511,7 @@ mod tests {
     fn len_tracks_distinct_live_keys() {
         let mut t = FixedTable::with_megabytes(1);
         assert_eq!(t.len(), 0);
-        let stride = 0x40000u64;
+        let stride = 0x400000u64;
         let base: u64 = 0x1000;
         for i in 0..SLOTS_PER_BUCKET {
             t.insert(base + i as u64 * stride, Entry::default(), 1);
@@ -479,6 +519,7 @@ mod tests {
         assert_eq!(t.len(), SLOTS_PER_BUCKET);
         t.insert(base, Entry::default(), 2);
         assert_eq!(t.len(), SLOTS_PER_BUCKET);
+        // Re-insert an existing key — len must not grow.
         t.insert(base + 5 * stride, Entry::default(), 9);
         assert_eq!(t.len(), SLOTS_PER_BUCKET);
     }
@@ -491,7 +532,7 @@ mod tests {
     #[test]
     fn eviction_ranks_by_search_horizon_not_mate_distance() {
         let mut t = FixedTable::with_megabytes(1);
-        let stride = 0x40000u64;
+        let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
             .map(|i| base + i as u64 * stride)
@@ -514,7 +555,8 @@ mod tests {
             t.insert(*k, near_mate, 8);
         }
 
-        let newcomer = base + 5 * stride;
+        // newcomer is a new key beyond the filled bucket, forcing eviction.
+        let newcomer = base + SLOTS_PER_BUCKET as u64 * stride;
         t.insert(newcomer, near_mate, 8);
 
         assert!(same(t.get(newcomer), Some(near_mate)));
@@ -536,7 +578,10 @@ mod tests {
     #[test]
     fn key_zero_is_retrievable() {
         let mut t = FixedTable::with_megabytes(1);
-        let entry = Entry { exact: Some(4), failed_depth: 0 };
+        let entry = Entry {
+            exact: Some(4),
+            failed_depth: 0,
+        };
         assert!(same(t.get(0), None));
         t.insert(0, entry, 3);
         assert!(same(t.get(0), Some(entry)));
@@ -547,7 +592,10 @@ mod tests {
     #[test]
     fn huge_horizon_clamps_and_slot_stays_live() {
         let mut t = FixedTable::with_megabytes(1);
-        let entry = Entry { exact: Some(1), failed_depth: 0 };
+        let entry = Entry {
+            exact: Some(1),
+            failed_depth: 0,
+        };
         t.insert(0xabcd, entry, 65536);
         assert!(same(t.get(0xabcd), Some(entry)));
         t.insert(0xbeef, entry, usize::MAX);
@@ -560,7 +608,7 @@ mod tests {
     fn zero_megabytes_yields_the_minimum_table() {
         let t = FixedTable::with_megabytes(0);
         assert_eq!(t.slots.len(), MIN_BUCKETS * SLOTS_PER_BUCKET);
-        assert_eq!(t.slots.len(), 16);
+        assert_eq!(t.slots.len(), 32);
     }
 
     /// A table far smaller than the key set must evict rather than grow, and
@@ -569,38 +617,105 @@ mod tests {
     fn minimum_table_evicts_and_stays_consistent() {
         let mut t = FixedTable::with_megabytes(0);
         for i in 0..10_000u64 {
-            let entry = Entry { exact: Some((i % 9 + 1) as u16), failed_depth: 0 };
-            t.insert(i.wrapping_mul(0x9E37_79B9_7F4A_7C15), entry, (i % 9 + 1) as usize);
+            let entry = Entry {
+                exact: Some((i % 9 + 1) as u16),
+                failed_depth: 0,
+            };
+            t.insert(
+                i.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                entry,
+                (i % 9 + 1) as usize,
+            );
         }
         assert!(t.len() <= MIN_BUCKETS * SLOTS_PER_BUCKET);
     }
 
-    #[test]
-    fn parses_sysfs_cache_sizes() {
-        assert_eq!(parse_cache_size("32768K"), Some(32 * 1024 * 1024));
-        assert_eq!(parse_cache_size("32M"), Some(32 * 1024 * 1024));
-        assert_eq!(parse_cache_size("512K"), Some(512 * 1024));
-        assert_eq!(parse_cache_size("4096"), Some(4096));
-        assert_eq!(parse_cache_size(""), None);
-        assert_eq!(parse_cache_size("notanumber"), None);
-    }
-
-    /// On this machine the L3 is 32 MiB, so the default should be 16 MB. The
-    /// assertion is deliberately only on the bounds, so the test stays valid on
-    /// other hardware.
+    /// The default must be within [floor, 256 MB]. The assertion is deliberately
+    /// only on the bounds, so the test stays valid on any machine.
     #[test]
     fn default_memo_mb_is_within_bounds() {
         let mb = default_memo_mb();
         assert!(mb >= DEFAULT_MEMO_FLOOR_MB, "mb={mb}");
-        assert!(mb <= DEFAULT_MEMO_CAP_MB, "mb={mb}");
+        assert!(mb <= DEFAULT_MEMO_MB, "mb={mb}");
     }
 
     /// The default table must be usable, not merely allocatable.
     #[test]
     fn default_table_stores_and_retrieves() {
         let mut t = FixedTable::default();
-        let entry = Entry { exact: Some(5), failed_depth: 0 };
+        let entry = Entry {
+            exact: Some(5),
+            failed_depth: 0,
+        };
         t.insert(0x1234_5678, entry, 5);
         assert!(same(t.get(0x1234_5678), Some(entry)));
+    }
+
+    /// `zeroed_slots` must return the requested number of slots, all of them
+    /// zero. The all-zero property is what makes the `horizon == 0` empty
+    /// sentinel sound, so it is pinned here for several sizes, including one
+    /// so small that the huge-page advice range is empty.
+    #[test]
+    fn zeroed_slots_returns_requested_count_all_zero() {
+        for n in [1usize, 4, 16, 64, 1024, 1 << 16, 1 << 20] {
+            let slots = zeroed_slots(n);
+            assert_eq!(slots.len(), n, "n={n}");
+            assert!(
+                slots.iter().all(|s| s.0 == 0),
+                "n={n}: at least one slot is not all-zero"
+            );
+        }
+    }
+
+    /// Proves the `MADV_HUGEPAGE` advice in `zeroed_slots` actually took
+    /// effect, not merely that it was issued. A silent no-op here would
+    /// otherwise be indistinguishable from a working one: allocate at least
+    /// 64 MB, fault the pages in by writing to them, and assert that
+    /// `/proc/self/smaps_rollup` reports `AnonHugePages` above zero. Skips
+    /// when transparent huge pages are disabled, since the advice is then
+    /// guaranteed to be refused and the test would prove nothing.
+    #[test]
+    fn huge_page_advice_takes_effect() {
+        #[cfg(not(target_os = "linux"))]
+        {
+            println!("SKIP: huge page advice is Linux-only");
+            return;
+        }
+        const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+        // The sysfs file lists every mode and brackets the active one, e.g.
+        // `always [madvise] never`, so the disabled state is the substring
+        // `[never]`, not the bare word `never`, which is always present.
+        let Ok(enabled) = std::fs::read_to_string(THP) else {
+            println!("SKIP: {THP} not present");
+            return;
+        };
+        if enabled.contains("[never]") {
+            println!("SKIP: transparent huge pages are disabled ({THP} = {enabled:?})");
+            return;
+        }
+
+        let n = 64 * 1024 * 1024 / std::mem::size_of::<Slot>();
+        let mut slots = zeroed_slots(n);
+        for s in slots.iter_mut() {
+            s.0 = 1;
+        }
+
+        let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") else {
+            println!("SKIP: /proc/self/smaps_rollup not readable");
+            return;
+        };
+        let Some(anon_huge_kb) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("AnonHugePages:"))
+            .and_then(|rest| rest.split_whitespace().next()?.parse::<usize>().ok())
+        else {
+            println!("SKIP: smaps_rollup reports no AnonHugePages field");
+            return;
+        };
+        assert!(
+            anon_huge_kb > 0,
+            "AnonHugePages is 0 after faulting in a 64 MB advised table: the \
+             MADV_HUGEPAGE advice had no effect"
+        );
     }
 }

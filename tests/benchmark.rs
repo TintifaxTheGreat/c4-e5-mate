@@ -23,6 +23,12 @@ use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::Position;
 use std::time::Instant;
 
+/// Table size these baselines were measured at, in megabytes.
+///
+/// Pinned so future default changes cannot invalidate these baselines.
+/// Follows the same convention as `dense_deep.rs`.
+const MEMO_MB: usize = 256;
+
 /// A benchmark case: position, depth, whether `--forced` applies, the expected
 /// node count, what last changed it, and a wall-clock budget.
 ///
@@ -46,8 +52,8 @@ const FAST: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 11,
         forced: false,
-        nodes: 1_808_284,
-        note: "checks-first ordering at alpha nodes, 2026-11-27",
+        nodes: 1_557_091,
+        note: "pinned at 256 MB, 2026-11-29",
         budget_secs: 10.0,
     },
     Case {
@@ -55,8 +61,8 @@ const FAST: &[Case] = &[
         fen: "4k3/8/8/8/8/8/8/3RK3 w - - 0 1",
         plies: 15,
         forced: false,
-        nodes: 834_932,
-        note: "checks-first ordering at alpha nodes, 2026-11-27",
+        nodes: 834_930,
+        note: "pinned at 256 MB, 2026-11-29",
         budget_secs: 5.0,
     },
 ];
@@ -67,8 +73,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 11,
         forced: false,
-        nodes: 13_582_712,
-        note: "checks-first ordering at alpha nodes, 2026-11-27",
+        nodes: 12_312_332,
+        note: "pinned at 256 MB, 8-byte slots, 2026-11-29",
         budget_secs: 60.0,
     },
     Case {
@@ -76,8 +82,8 @@ const SLOW: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 13,
         forced: false,
-        nodes: 44_876_810,
-        note: "checks-first ordering, 2026-11-27; measured via mate_distance()",
+        nodes: 37_036_734,
+        note: "pinned at 256 MB, 8-byte slots, 2026-11-29; measured via mate_distance()",
         budget_secs: 180.0,
     },
     Case {
@@ -85,8 +91,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 31,
         forced: true,
-        nodes: 156_762_863,
-        note: "measured via mate_distance(), 2026-11-27",
+        nodes: 131_827_287,
+        note: "pinned at 256 MB, 8-byte slots, 2026-11-29; measured via mate_distance()",
         budget_secs: 600.0,
     },
 ];
@@ -97,7 +103,9 @@ fn run_case(case: &Case) -> (u64, std::time::Duration, bool) {
     if case.forced {
         p = p.with_forced();
     }
-    let p = p.with_time_budget(std::time::Duration::from_secs_f64(case.budget_secs));
+    let p = p
+        .with_memo_mb(MEMO_MB)
+        .with_time_budget(std::time::Duration::from_secs_f64(case.budget_secs));
     let started = Instant::now();
     p.mate_distance();
     let elapsed = started.elapsed();
@@ -204,7 +212,7 @@ fn corpus_111() {
     let mut nodes = 0u64;
     for e in &slice {
         let n = e.mate_in.expect("filtered") as usize;
-        let p = Position::new(e.fen.clone(), 2 * n - 1);
+        let p = Position::new(e.fen.clone(), 2 * n - 1).with_memo_mb(MEMO_MB);
         if p.mate_distance() == Some(2 * n - 1) {
             solved += 1;
         }
@@ -220,7 +228,7 @@ fn corpus_111() {
     assert_eq!(solved, slice.len(), "every #1-#4 entry should be solved");
     assert_eq!(slice.len(), 111, "the #1-#4 slice should hold 111 entries");
     assert_eq!(
-        nodes, 3_790_932,
+        nodes, 3_790_778,
         "corpus node total changed. This is deterministic, so a change means the \
          search changed. If that was intended, update this figure and say what changed."
     );

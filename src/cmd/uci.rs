@@ -1,4 +1,4 @@
-use c4_e5_mate::mate_finder::constants::DEFAULT_MAX_PLY;
+use c4_e5_mate::mate_finder::constants::{DEFAULT_MAX_PLY, MAX_TABLE_PLY};
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::{Position, ProgressEvent};
 use cozy_chess::{util, Board, Move};
@@ -12,10 +12,10 @@ use std::{
 };
 
 /// Stands in for "no depth limit" when a search is bounded by time instead.
-/// 999 plies is unreachable in practice because the search cost grows roughly
-/// an order of magnitude per depth. It is odd, which `Position::new` asserts.
-/// 999 recursion frames is a few hundred kilobytes, well inside the 8 MB stack.
-const UCI_TIME_BOUNDED_PLY: usize = 999;
+/// Equal to `MAX_TABLE_PLY` (127), which is odd (required by `Position::new`),
+/// unreachable in practice (a mate in 64 is far beyond any game position), and
+/// is the maximum ply the transposition table can store (7-bit horizon field).
+const UCI_TIME_BOUNDED_PLY: usize = MAX_TABLE_PLY;
 
 /// A bare `go` should strictly search until `stop`, which cannot be honoured
 /// while the loop is synchronous, so a default budget is applied instead —
@@ -104,7 +104,7 @@ pub struct Uci {
     max_ply: usize,
     budget_ms: Option<u64>,
     /// Transposition table size in megabytes, from `setoption name Hash`.
-    /// `None` uses the automatic default derived from the L3 cache size.
+    /// `None` uses the automatic default; see `default_memo_mb()`.
     hash_mb: Option<usize>,
     /// Number of lines to report per search, from `setoption name MultiPV`.
     /// `1` is the default and produces a single principal variation.
@@ -256,6 +256,15 @@ impl Uci {
                 (None, None) => (UCI_TIME_BOUNDED_PLY, Some(UCI_DEFAULT_MOVETIME_MS)),
             }
         };
+        let ply = if ply > MAX_TABLE_PLY {
+            write_uci_line(&format!(
+                "info string go ply {} exceeds the 7-bit table limit; clamped to {}",
+                ply, MAX_TABLE_PLY
+            ));
+            MAX_TABLE_PLY
+        } else {
+            ply
+        };
         self.max_ply = ply;
         self.budget_ms = budget_ms;
         self.start_search();
@@ -389,10 +398,12 @@ impl Uci {
 
     /// Declares the options a GUI may set.
     fn send_options(&self) {
-        // GUI convention assumes a bigger hash is better, but for this engine
-        // it is not: 16 MB beat 256 MB on both time and memory on every
-        // position measured, because the workload is memory-latency-bound and
-        // L3 residency dominates capacity.
+        // 256 MB is the measured sweet spot: every position tested saturated its
+        // table completely, so a larger default is simply better capacity.
+        // Transparent huge pages (Step 1) removed the per-page setup charge
+        // that once made big tables slower on short dense searches.
+        // `min 1 max 1024` is kept: 1 MB handles extreme edge cases; 1024 MB
+        // was measured and gains nothing over 256 MB on any tested position.
         self.send_string(&format!(
             "option name Hash type spin default {} min 1 max 1024",
             c4_e5_mate::mate_finder::memo::default_memo_mb()

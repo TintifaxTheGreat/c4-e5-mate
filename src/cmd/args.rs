@@ -3,7 +3,7 @@
 
 use crate::cmd::run_epd::run_epd_mode;
 use crate::cmd::run_fen::run_fen_mode;
-use c4_e5_mate::mate_finder::constants::DEFAULT_MAX_PLY;
+use c4_e5_mate::mate_finder::constants::{DEFAULT_MAX_PLY, MAX_TABLE_PLY};
 use c4_e5_mate::mate_finder::fen::normalise;
 use std::path::PathBuf;
 
@@ -101,11 +101,17 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 if epd_file.is_some() {
                     return Err("--max-ply belongs to --fen mode, not --epd mode".to_string());
                 }
-                max_ply = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("invalid --max-ply: {}", value))?,
-                );
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid --max-ply: {}", value))?;
+                if n > MAX_TABLE_PLY {
+                    return Err(format!(
+                        "--max-ply {} exceeds the maximum of {}; ply values are \
+                         stored in 7-bit fields in the transposition table",
+                        n, MAX_TABLE_PLY
+                    ));
+                }
+                max_ply = Some(n);
             }
             "--format" => {
                 let value = args

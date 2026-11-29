@@ -123,7 +123,8 @@ impl Position {
     ///
     /// # Panics
     ///
-    /// Panics if `max_ply` is even, or if `fen` does not parse as a valid FEN.
+    /// Panics if `max_ply` is even, exceeds `MAX_TABLE_PLY` (127), or if `fen`
+    /// does not parse as a valid FEN.
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
@@ -138,6 +139,13 @@ impl Position {
     /// `Default`, so a new field cannot be added to one and forgotten in the
     /// other.
     fn with_board(board: Board, max_ply: usize) -> Self {
+        // The transposition table stores plies in 7-bit fields; a larger value
+        // would silently truncate a proven mate distance into a wrong answer.
+        assert!(
+            max_ply <= MAX_TABLE_PLY,
+            "max_ply {max_ply} exceeds MAX_TABLE_PLY {MAX_TABLE_PLY}; \
+             plies are stored in 7-bit table fields"
+        );
         Self {
             max_ply,
             published_done: std::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
@@ -1303,5 +1311,13 @@ mod tests {
             });
         assert_eq!(plain, reported, "the two forms must return the same line");
         assert!(!depths.is_empty(), "at least one depth should be reported");
+    }
+
+    /// A ply above 127 must panic immediately rather than silently truncating
+    /// a proven mate distance in the transposition table's 7-bit field.
+    #[test]
+    #[should_panic(expected = "exceeds MAX_TABLE_PLY")]
+    fn max_ply_above_127_panics() {
+        Position::new(MATE_IN_2_FEN.to_string(), 129);
     }
 }
