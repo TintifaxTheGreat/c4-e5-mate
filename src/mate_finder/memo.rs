@@ -1,6 +1,7 @@
 //! The transposition table shared by the forced-mate search.
 
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// What is known about one position's forced-mate distance.
 ///
@@ -141,7 +142,7 @@ impl Slot {
 
 const SLOTS_PER_BUCKET: usize = 8;
 const MIN_BUCKETS: usize = 4;
-const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<Slot>();
+const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<AtomicU64>();
 
 /// Machine-independent default table size in megabytes.
 const DEFAULT_MEMO_MB: usize = 256;
@@ -224,7 +225,7 @@ pub fn default_memo_mb() -> usize {
     chosen.max(DEFAULT_MEMO_FLOOR_MB)
 }
 
-/// Allocates `n` zeroed slots without writing to them.
+/// Allocates `n` zeroed `AtomicU64` slots without writing to them.
 ///
 /// `Vec::resize_with` would touch every slot, so the full budget would be
 /// paid in resident memory and in `memset` time before the search even
@@ -248,18 +249,19 @@ pub fn default_memo_mb() -> usize {
 ///
 /// On platforms without that behaviour this is merely no worse than an
 /// explicit zeroing loop; correctness does not depend on it.
-fn zeroed_slots(n: usize) -> Vec<Slot> {
-    let layout = std::alloc::Layout::array::<Slot>(n).expect("slot array layout");
-    // SAFETY: `Slot` is `#[repr(C)]` and every field is an integer, so the
-    // all-zero bit pattern is a valid `Slot` — key 0, `exact` 0 meaning
-    // absent, `horizon` 0 meaning empty. `alloc_zeroed` returns a block of
-    // `layout.size()` zeroed bytes aligned to `align_of::<Slot>()`, which is
-    // exactly what `Vec<Slot>` requires of its buffer, and `layout` was built
-    // by `Layout::array::<Slot>(n)` so it matches the layout `Vec` itself
-    // would use for `n` elements. Length and capacity are both `n`, so the
-    // `Vec` owns the entire block and will free it with the same layout.
+fn zeroed_slots(n: usize) -> Vec<AtomicU64> {
+    let layout = std::alloc::Layout::array::<AtomicU64>(n).expect("slot array layout");
+    // SAFETY: `AtomicU64` has the same size, alignment, and in-memory
+    // representation as `u64` (guaranteed by the standard library), so the
+    // all-zero bit pattern is a valid `AtomicU64` with value 0 — matching the
+    // empty-slot sentinel `horizon == 0`. `alloc_zeroed` returns a block of
+    // `layout.size()` zeroed bytes aligned to `align_of::<AtomicU64>()`, which
+    // is exactly what `Vec<AtomicU64>` requires of its buffer, and `layout` was
+    // built by `Layout::array::<AtomicU64>(n)` so it matches the layout `Vec`
+    // itself would use for `n` elements. Length and capacity are both `n`, so
+    // the `Vec` owns the entire block and will free it with the same layout.
     unsafe {
-        let ptr = std::alloc::alloc_zeroed(layout) as *mut Slot;
+        let ptr = std::alloc::alloc_zeroed(layout) as *mut AtomicU64;
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -286,13 +288,19 @@ fn zeroed_slots(n: usize) -> Vec<Slot> {
 /// indexed by masking, never modulo: integer division costs 20-40 cycles
 /// against one for `&`, and this path runs ~50 million times per search.
 ///
+/// Slots are stored as `AtomicU64` so the table can be shared across threads
+/// (P0 and later). `Relaxed` ordering is correct: entries are facts — a proven
+/// mate distance, or a proven "no mate within N plies" — so no reader depends
+/// on an ordering relationship between writes. Each slot is a single `u64`, so
+/// reads and writes are atomic by construction; there is no tearing.
+///
 /// Key 0 is a legitimate Zobrist value, so an empty slot is identified by the
 /// sentinel `horizon == 0` rather than by a key sentinel.
 ///
 pub(crate) struct FixedTable {
-    slots: Vec<Slot>,
+    slots: Vec<AtomicU64>,
     mask: usize,
-    len: usize,
+    len: AtomicUsize,
 }
 
 impl FixedTable {
@@ -319,7 +327,7 @@ impl FixedTable {
         Self {
             slots: zeroed_slots(buckets * SLOTS_PER_BUCKET),
             mask: buckets - 1,
-            len: 0,
+            len: AtomicUsize::new(0),
         }
     }
 
@@ -328,7 +336,7 @@ impl FixedTable {
         let bucket = (key as usize) & self.mask;
         let base = bucket * SLOTS_PER_BUCKET;
         for i in 0..SLOTS_PER_BUCKET {
-            let slot = self.slots[base + i];
+            let slot = Slot(self.slots[base + i].load(Ordering::Relaxed));
             if slot.horizon() != 0 && slot.matches_key(key) {
                 return Some(slot.entry());
             }
@@ -338,23 +346,25 @@ impl FixedTable {
 
     /// Inserts `entry` for `key`, evicting the shallowest entry if the bucket
     /// is full. An empty slot is always used before any eviction.
-    pub(crate) fn insert(&mut self, key: u64, entry: Entry, remaining: usize) {
+    pub(crate) fn insert(&self, key: u64, entry: Entry, remaining: usize) {
         let bucket = (key as usize) & self.mask;
         let base = bucket * SLOTS_PER_BUCKET;
 
         for i in 0..SLOTS_PER_BUCKET {
             let idx = base + i;
-            if self.slots[idx].horizon() != 0 && self.slots[idx].matches_key(key) {
-                self.slots[idx] = Slot::new(key, entry, remaining);
+            let slot = Slot(self.slots[idx].load(Ordering::Relaxed));
+            if slot.horizon() != 0 && slot.matches_key(key) {
+                self.slots[idx].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
                 return;
             }
         }
 
         for i in 0..SLOTS_PER_BUCKET {
             let idx = base + i;
-            if self.slots[idx].horizon() == 0 {
-                self.slots[idx] = Slot::new(key, entry, remaining);
-                self.len += 1;
+            let slot = Slot(self.slots[idx].load(Ordering::Relaxed));
+            if slot.horizon() == 0 {
+                self.slots[idx].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
+                self.len.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
@@ -362,16 +372,21 @@ impl FixedTable {
         let mut victim = base;
         for i in 1..SLOTS_PER_BUCKET {
             let idx = base + i;
-            if self.slots[idx].horizon() < self.slots[victim].horizon() {
+            let s = Slot(self.slots[idx].load(Ordering::Relaxed));
+            if s.horizon() < Slot(self.slots[victim].load(Ordering::Relaxed)).horizon() {
                 victim = idx;
             }
         }
-        self.slots[victim] = Slot::new(key, entry, remaining);
+        self.slots[victim].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
     }
 
     /// Returns the number of occupied slots, tracked incrementally.
+    ///
+    /// With multiple threads this is approximate: parallel inserts into
+    /// previously-empty slots may race on `len`, so the value reflects the
+    /// count of `fetch_add` calls completed, not an exact snapshot.
     pub(crate) fn len(&self) -> usize {
-        self.len
+        self.len.load(Ordering::Relaxed)
     }
 }
 
@@ -396,7 +411,7 @@ mod tests {
     #[test]
     fn slot_is_8_bytes_and_bucket_is_64_bytes() {
         assert_eq!(std::mem::size_of::<Slot>(), 8);
-        assert_eq!(SLOTS_PER_BUCKET * std::mem::size_of::<Slot>(), 64);
+        assert_eq!(SLOTS_PER_BUCKET * std::mem::size_of::<AtomicU64>(), 64);
     }
 
     #[test]
@@ -404,7 +419,7 @@ mod tests {
         for mb in [1usize, 2, 3, 4, 7, 8, 16, 256] {
             let t = FixedTable::with_megabytes(mb);
             let buckets = t.slots.len() / SLOTS_PER_BUCKET;
-            let footprint = t.slots.len() * std::mem::size_of::<Slot>();
+            let footprint = t.slots.len() * std::mem::size_of::<AtomicU64>();
             let budget = mb * 1_048_576;
             assert!(buckets.is_power_of_two(), "mb={mb}");
             assert!(buckets >= MIN_BUCKETS, "mb={mb}");
@@ -421,7 +436,7 @@ mod tests {
 
     #[test]
     fn insert_then_get_returns_same_entry() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         let entry = Entry {
             exact: Some(3),
             failed_depth: 5,
@@ -438,7 +453,7 @@ mod tests {
 
     #[test]
     fn colliding_keys_both_retrievable_while_bucket_has_room() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         let e1 = Entry {
             exact: Some(1),
             failed_depth: 0,
@@ -460,7 +475,7 @@ mod tests {
 
     #[test]
     fn deep_entry_evicts_shallow_one() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         // stride >= 2^22 so each key gets a distinct 43-bit tag (key >> 21).
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
@@ -489,7 +504,7 @@ mod tests {
 
     #[test]
     fn shallow_entry_into_deep_bucket_leaves_deep_intact() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
@@ -509,7 +524,7 @@ mod tests {
 
     #[test]
     fn len_tracks_distinct_live_keys() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         assert_eq!(t.len(), 0);
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
@@ -531,7 +546,7 @@ mod tests {
     /// evict one of the others; ranking by `remaining` evicts `k0`.
     #[test]
     fn eviction_ranks_by_search_horizon_not_mate_distance() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
@@ -577,7 +592,7 @@ mod tests {
     /// sentinel existed to protect, and it must still hold.
     #[test]
     fn key_zero_is_retrievable() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         let entry = Entry {
             exact: Some(4),
             failed_depth: 0,
@@ -591,7 +606,7 @@ mod tests {
     /// `65536 as u16` is 0, which would make a live slot read as empty.
     #[test]
     fn huge_horizon_clamps_and_slot_stays_live() {
-        let mut t = FixedTable::with_megabytes(1);
+        let t = FixedTable::with_megabytes(1);
         let entry = Entry {
             exact: Some(1),
             failed_depth: 0,
@@ -615,7 +630,7 @@ mod tests {
     /// must keep answering correctly for whatever it retained.
     #[test]
     fn minimum_table_evicts_and_stays_consistent() {
-        let mut t = FixedTable::with_megabytes(0);
+        let t = FixedTable::with_megabytes(0);
         for i in 0..10_000u64 {
             let entry = Entry {
                 exact: Some((i % 9 + 1) as u16),
@@ -642,7 +657,7 @@ mod tests {
     /// The default table must be usable, not merely allocatable.
     #[test]
     fn default_table_stores_and_retrieves() {
-        let mut t = FixedTable::default();
+        let t = FixedTable::default();
         let entry = Entry {
             exact: Some(5),
             failed_depth: 0,
@@ -661,7 +676,7 @@ mod tests {
             let slots = zeroed_slots(n);
             assert_eq!(slots.len(), n, "n={n}");
             assert!(
-                slots.iter().all(|s| s.0 == 0),
+                slots.iter().all(|s| s.load(Ordering::Relaxed) == 0),
                 "n={n}: at least one slot is not all-zero"
             );
         }
@@ -694,10 +709,10 @@ mod tests {
             return;
         }
 
-        let n = 64 * 1024 * 1024 / std::mem::size_of::<Slot>();
-        let mut slots = zeroed_slots(n);
-        for s in slots.iter_mut() {
-            s.0 = 1;
+        let n = 64 * 1024 * 1024 / std::mem::size_of::<AtomicU64>();
+        let slots = zeroed_slots(n);
+        for s in slots.iter() {
+            s.store(1, Ordering::Relaxed);
         }
 
         let Ok(text) = std::fs::read_to_string("/proc/self/smaps_rollup") else {

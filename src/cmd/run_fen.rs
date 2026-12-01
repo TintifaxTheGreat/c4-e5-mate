@@ -62,10 +62,11 @@ fn build_position(opts: &FenOptions) -> Position {
     } else {
         position
     };
-    match opts.max_time {
+    let position = match opts.max_time {
         Some(secs) => position.with_time_budget(std::time::Duration::from_secs_f64(secs)),
         None => position,
-    }
+    };
+    position.with_threads(opts.threads)
 }
 
 fn print_stats(position: &Position) {

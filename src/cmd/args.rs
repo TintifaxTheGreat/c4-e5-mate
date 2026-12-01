@@ -31,6 +31,8 @@ pub(crate) struct FenOptions {
     pub(crate) forced: bool,
     pub(crate) profile_root: bool,
     pub(crate) max_time: Option<f64>,
+    /// Number of threads for root-move evaluation. 1 = deterministic baseline.
+    pub(crate) threads: usize,
 }
 
 pub(crate) struct EpdOptions {
@@ -43,7 +45,7 @@ pub(crate) struct EpdOptions {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS] [--threads N]"
     );
     eprintln!(
         "       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS]"
@@ -76,6 +78,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut forced = false;
     let mut profile_root = false;
     let mut max_time: Option<f64> = None;
+    let mut threads: usize = 1;
     let mut epd_file: Option<String> = None;
     let mut max_mate: Option<i32> = None;
     let mut limit: Option<usize> = None;
@@ -188,6 +191,30 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 }
                 max_time = Some(secs);
             }
+            "--threads" => {
+                if epd_file.is_some() {
+                    return Err("--threads belongs to --fen mode, not --epd mode".to_string());
+                }
+                let value = args
+                    .next()
+                    .ok_or_else(|| "missing value for --threads".to_string())?;
+                let n: usize = value
+                    .parse()
+                    .map_err(|_| format!("invalid --threads: {}", value))?;
+                if n == 0 {
+                    return Err(format!("--threads must be at least 1, got {}", value));
+                }
+                let max = std::thread::available_parallelism()
+                    .map(|p| p.get())
+                    .unwrap_or(64);
+                if n > max {
+                    return Err(format!(
+                        "--threads {} exceeds the detected core count {}",
+                        n, max
+                    ));
+                }
+                threads = n;
+            }
             "--epd" => {
                 let value = args
                     .next()
@@ -248,6 +275,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 forced,
                 profile_root,
                 max_time,
+                threads,
             };
             run_fen_mode(&opts);
         })),

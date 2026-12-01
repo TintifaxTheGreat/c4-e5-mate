@@ -109,6 +109,9 @@ pub struct Uci {
     /// Number of lines to report per search, from `setoption name MultiPV`.
     /// `1` is the default and produces a single principal variation.
     multipv: usize,
+    /// Number of threads for root-move evaluation, from `setoption name Threads`.
+    /// Default 1 is the canonical deterministic mode.
+    threads: usize,
     /// The running search, if any. The thread owns output and prints its own
     /// `bestmove`; the main loop only clears the flag and joins.
     search: Option<RunningSearch>,
@@ -128,6 +131,7 @@ impl Uci {
             budget_ms: None,
             hash_mb: None,
             multipv: 1,
+            threads: 1,
             search: None,
         }
     }
@@ -278,6 +282,7 @@ impl Uci {
         let budget_ms = self.budget_ms;
         let multipv = self.multipv;
 
+        let threads = self.threads;
         let stop = Arc::new(AtomicBool::new(true));
         let mut position = Position::new(fen, max_ply).with_stop_flag(Arc::clone(&stop));
         if let Some(mb) = self.hash_mb {
@@ -286,6 +291,7 @@ impl Uci {
         if let Some(ms) = budget_ms {
             position = position.with_time_budget(std::time::Duration::from_millis(ms));
         }
+        position = position.with_threads(threads);
         let node_counter = Arc::clone(&position.node_counter());
         let started = Instant::now();
 
@@ -409,6 +415,12 @@ impl Uci {
             c4_e5_mate::mate_finder::memo::default_memo_mb()
         ));
         self.send_string("option name MultiPV type spin default 1 min 1 max 218");
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(64);
+        self.send_string(&format!(
+            "option name Threads type spin default 1 min 1 max {max_threads}"
+        ));
     }
 
     /// Sends `uciok`.
@@ -454,6 +466,20 @@ impl Uci {
                 }
                 _ => {
                     self.send_string("info string MultiPV must be between 1 and 218");
+                }
+            }
+        } else if name.eq_ignore_ascii_case("Threads") {
+            let max = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(64);
+            match value.and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) if n >= 1 && n <= max => {
+                    self.threads = n;
+                }
+                _ => {
+                    self.send_string(&format!(
+                        "info string Threads must be between 1 and {max}"
+                    ));
                 }
             }
         }

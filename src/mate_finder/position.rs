@@ -54,6 +54,10 @@ pub struct SearchStats {
     /// Entries inserted into the memo.
     pub inserts: u64,
     /// Largest number of live memo entries seen.
+    ///
+    /// With `--threads N > 1` this is approximate: each worker tracks the table
+    /// size independently and the per-worker peaks are merged by taking the
+    /// maximum. The true peak may be higher than any single worker observed.
     pub peak_entries: u64,
     /// Inserts per remaining-horizon value; sums to `inserts`.
     pub horizon_inserts: [u64; HORIZON_BUCKETS],
@@ -104,6 +108,9 @@ pub struct Position {
     /// calls sit in the move loop at ply 0 only, so the overhead is a few
     /// dozen `Instant::now` calls per depth.
     profile_root: bool,
+    /// Number of threads used to evaluate root moves in `best_moves`.
+    /// 1 (the default) is the canonical, deterministic, byte-identical path.
+    threads: usize,
     /// Cleared to stop the search. Shared so an external `stop` can clear it
     /// from another thread. Always present so the hot-path check is a single
     /// relaxed load with no `Option` branch.
@@ -164,6 +171,7 @@ impl Position {
             forced: false,
             root_profile: std::cell::RefCell::new(Vec::new()),
             profile_root: false,
+            threads: 1,
             running: Arc::new(AtomicBool::new(true)),
             deadline: None,
             aborted: Cell::new(false),
@@ -214,6 +222,21 @@ impl Position {
         self.aborted.get()
     }
 
+    /// Sets the number of threads used to evaluate root moves in `best_moves`.
+    ///
+    /// `1` (the default) is the canonical deterministic mode: behaviour and
+    /// node counts are byte-identical to the pre-threading baseline, and all
+    /// committed benchmarks run at `--threads 1`. Values above 1 parallelise
+    /// the root-move evaluation loop using Rayon work-stealing; the search
+    /// itself (the iterative-deepening inside each root move) remains sequential.
+    ///
+    /// `n` is clamped to 1 on the low side by the caller; there is no internal
+    /// upper bound, but Rayon will not use more threads than its global pool.
+    pub fn with_threads(mut self, n: usize) -> Self {
+        self.threads = n.max(1);
+        self
+    }
+
     /// Enables per-root-move timing, readable afterwards with [`Position::root_profile`].
     pub fn with_profile_root(mut self) -> Self {
         self.profile_root = true;
@@ -255,6 +278,63 @@ impl Position {
             horizon_inserts,
             table_mb: self.memo_mb.unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
             peak_rss_mb: peak_rss_mb(),
+        }
+    }
+
+    /// Creates a worker copy of this `Position` for use in one search task.
+    ///
+    /// The worker shares all `Arc` fields (`running`, `published_nodes`,
+    /// `published_done`, `published_total`) so it respects the global stop flag
+    /// and contributes to the progress bar. All `Cell` counters start at zero so
+    /// they can be summed across workers after the task finishes.
+    pub(crate) fn worker_clone(&self) -> Self {
+        Self {
+            max_ply: self.max_ply,
+            board: self.board.clone(),
+            probes: Cell::new(0),
+            exact_hits: Cell::new(0),
+            failed_hits: Cell::new(0),
+            misses: Cell::new(0),
+            inserts: Cell::new(0),
+            nodes: Cell::new(0),
+            published_nodes: Arc::clone(&self.published_nodes),
+            published_done: self.published_done.each_ref().map(Arc::clone),
+            published_total: self.published_total.each_ref().map(Arc::clone),
+            peak_entries: Cell::new(0),
+            horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
+            memo_mb: self.memo_mb,
+            forced: self.forced,
+            root_profile: std::cell::RefCell::new(Vec::new()),
+            profile_root: self.profile_root,
+            threads: 1,
+            running: Arc::clone(&self.running),
+            deadline: self.deadline,
+            aborted: Cell::new(false),
+        }
+    }
+
+    /// Adds all counter fields from `other` into `self`.
+    ///
+    /// `peak_entries` is a global property of the shared table; with multiple
+    /// workers it is approximate (each worker sees only the entries it inserted
+    /// and the ones already there at start). The merge takes the maximum rather
+    /// than summing, which is the least-wrong single value.
+    pub(crate) fn absorb_stats(&self, other: &Position) {
+        self.nodes.set(self.nodes.get() + other.nodes.get());
+        self.probes.set(self.probes.get() + other.probes.get());
+        self.exact_hits.set(self.exact_hits.get() + other.exact_hits.get());
+        self.failed_hits.set(self.failed_hits.get() + other.failed_hits.get());
+        self.misses.set(self.misses.get() + other.misses.get());
+        self.inserts.set(self.inserts.get() + other.inserts.get());
+        let op = other.peak_entries.get();
+        if op > self.peak_entries.get() {
+            self.peak_entries.set(op);
+        }
+        for (mine, theirs) in self.horizon_inserts.iter().zip(other.horizon_inserts.iter()) {
+            mine.set(mine.get() + theirs.get());
+        }
+        if other.aborted.get() {
+            self.aborted.set(true);
         }
     }
 
@@ -414,7 +494,7 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         remaining: usize,
-        cache: &mut Memo,
+        cache: &Memo,
         ply: usize,
     ) -> Option<usize> {
         // Callers outside the progress-reporting search pass `UNTRACKED_PLY`,
@@ -623,8 +703,8 @@ impl Position {
     /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
     /// for a correct `bm #N`. No lines are enumerated.
     pub fn mate_distance(&self) -> Option<usize> {
-        let mut cache = self.memo_for();
-        self.distance_with(&mut cache)
+        let cache = self.memo_for();
+        self.distance_with(&cache)
     }
 
     /// Returns the forced-mate distance in plies, reporting progress via the
@@ -639,8 +719,8 @@ impl Position {
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<usize> {
-        let mut cache = self.memo_for();
-        self.search_distance_with_progress(&mut cache, Some(&mut on_progress))
+        let cache = self.memo_for();
+        self.search_distance_with_progress(&cache, Some(&mut on_progress))
     }
 
     /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
@@ -655,7 +735,7 @@ impl Position {
     /// because the memo holds only exact distances, which are horizon-
     /// independent: a value proven at a shallower horizon is valid at a deeper
     /// one.
-    pub(crate) fn search_distance(&self, cache: &mut Memo) -> Option<usize> {
+    pub(crate) fn search_distance(&self, cache: &Memo) -> Option<usize> {
         self.search_distance_with_progress(cache, None)
     }
 
@@ -669,7 +749,7 @@ impl Position {
     /// value, so no events are emitted for depths beyond the mate distance.
     fn search_distance_with_progress(
         &self,
-        cache: &mut Memo,
+        cache: &Memo,
         mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
     ) -> Option<usize> {
         for d in (1..=self.max_ply).step_by(2) {
@@ -737,14 +817,14 @@ impl Position {
         &self,
         mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
     ) -> Option<Vec<Move>> {
-        let mut cache = self.memo_for();
+        let cache = self.memo_for();
         let root_distance = match on_progress.as_mut() {
-            Some(cb) => self.search_distance_with_progress(&mut cache, Some(cb)),
-            None => self.search_distance_with_progress(&mut cache, None),
+            Some(cb) => self.search_distance_with_progress(&cache, Some(cb)),
+            None => self.search_distance_with_progress(&cache, None),
         };
         let root_distance = root_distance?;
         // Root is an alpha node.
-        self.walk_pv(&mut cache, &self.board, root_distance, true)
+        self.walk_pv(&cache, &self.board, root_distance, true)
     }
 
     /// The principal variation beginning with `first`, or `None` if that move
@@ -758,8 +838,8 @@ impl Position {
     /// `MultiPV` applies to a handful of optimal moves on a position where a
     /// mate has already been found quickly.
     pub fn principal_variation_from(&self, first: Move) -> Option<Vec<Move>> {
-        let mut cache = self.memo_for();
-        let root_distance = self.search_distance_with_progress(&mut cache, None)?;
+        let cache = self.memo_for();
+        let root_distance = self.search_distance_with_progress(&cache, None)?;
         let mut child = self.board.clone();
         child.play_unchecked(first);
         if self.forced && child.checkers().is_empty() {
@@ -771,21 +851,21 @@ impl Position {
             .map(|exact| exact as usize);
         let value = match memoised {
             Some(v) => Some(v),
-            None => self.eval_node(&child, false, root_distance - 1, &mut cache, UNTRACKED_PLY),
+            None => self.eval_node(&child, false, root_distance - 1, &cache, UNTRACKED_PLY),
         };
         if value != Some(root_distance - 1) {
             return None;
         }
         let mut line = vec![first];
         // After playing `first` the node is a defender node.
-        let rest = self.walk_pv(&mut cache, &child, root_distance - 1, false)?;
+        let rest = self.walk_pv(&cache, &child, root_distance - 1, false)?;
         line.extend(rest);
         Some(line)
     }
 
     fn walk_pv(
         &self,
-        cache: &mut Memo,
+        cache: &Memo,
         start_board: &Board,
         start_distance: usize,
         start_is_alpha: bool,
@@ -861,7 +941,7 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         distance: usize,
-        cache: &mut Memo,
+        cache: &Memo,
     ) -> Option<(Move, Board, usize)> {
         let mut child = board.clone();
         child.play_unchecked(mv);
@@ -904,56 +984,97 @@ impl Position {
     /// [`Position::mate_distance_with_progress`]. The result is identical to
     /// [`Position::best_moves`]; sharing one memo between the search and the
     /// root expansion is what keeps the second phase to a single ply of work.
+    ///
+    /// When `threads > 1` (set via [`Position::with_threads`]), the second
+    /// phase (re-evaluating each root move at the proven distance) runs in
+    /// parallel using Rayon work-stealing. The first phase (iterative deepening
+    /// to find the distance) is always sequential. Node counts at `threads > 1`
+    /// are not reproducible; use `threads = 1` for regression measurement.
     pub fn best_moves_with_progress(
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<(usize, Vec<Move>)> {
-        let mut cache = self.memo_for();
+        let cache = Arc::new(self.memo_for());
         let root_distance =
-            self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
-        let mut best = Vec::new();
-        let mut evaluate_root = |mv: Move, cache: &mut FixedTable| {
-            let mut child = self.board.clone();
-            child.play_unchecked(mv);
-            if self.forced && child.checkers().is_empty() {
-                return;
-            }
-            let memoised = cache
-                .get(child.hash())
-                .and_then(|entry| entry.exact)
-                .map(|exact| exact as usize);
-            let value = match memoised {
-                Some(v) => Some(v),
-                None => self.eval_node(&child, false, root_distance - 1, cache, UNTRACKED_PLY),
-            };
-            if value == Some(root_distance - 1) {
-                best.push(mv);
-            }
-        };
+            self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
+
+        // Collect root moves paired with pre-built worker clones so the
+        // parallel branch can send each (move, worker) to a different thread
+        // without sharing &self (which is !Sync due to Cell counters).
+        let mut work: Vec<(Move, Self)> = Vec::new();
         if self.forced {
             let masks = check_masks(&self.board);
             self.board.generate_moves_for(masks.sources, |moves| {
                 for mv in moves {
-                    evaluate_root(mv, &mut cache);
+                    work.push((mv, self.worker_clone()));
                 }
                 false
             });
             self.board.generate_moves_for(!masks.sources, |mut moves| {
                 moves.to &= masks.dests;
                 for mv in moves {
-                    evaluate_root(mv, &mut cache);
+                    work.push((mv, self.worker_clone()));
                 }
                 false
             });
         } else {
             self.board.generate_moves(|moves| {
                 for mv in moves {
-                    evaluate_root(mv, &mut cache);
+                    work.push((mv, self.worker_clone()));
                 }
                 false
             });
         }
+
+        let results: Vec<(Move, bool, Self)> = if self.threads <= 1 {
+            work.into_iter()
+                .map(|(mv, worker)| {
+                    let optimal = worker.evaluate_root_move(mv, root_distance, &cache);
+                    (mv, optimal, worker)
+                })
+                .collect()
+        } else {
+            use rayon::prelude::*;
+            work.into_par_iter()
+                .map(|(mv, worker)| {
+                    let optimal = worker.evaluate_root_move(mv, root_distance, &cache);
+                    (mv, optimal, worker)
+                })
+                .collect()
+        };
+
+        let mut best = Vec::new();
+        for (mv, optimal, worker) in results {
+            if optimal {
+                best.push(mv);
+            }
+            self.absorb_stats(&worker);
+        }
         Some((root_distance, best))
+    }
+
+    /// Returns whether `mv` from the root achieves `root_distance - 1` at the
+    /// defender node after playing it. Used to identify all optimal root moves.
+    fn evaluate_root_move(
+        &self,
+        mv: Move,
+        root_distance: usize,
+        cache: &FixedTable,
+    ) -> bool {
+        let mut child = self.board.clone();
+        child.play_unchecked(mv);
+        if self.forced && child.checkers().is_empty() {
+            return false;
+        }
+        let memoised = cache
+            .get(child.hash())
+            .and_then(|entry| entry.exact)
+            .map(|exact| exact as usize);
+        let value = match memoised {
+            Some(v) => Some(v),
+            None => self.eval_node(&child, false, root_distance - 1, cache, UNTRACKED_PLY),
+        };
+        value == Some(root_distance - 1)
     }
 }
 
