@@ -1320,4 +1320,14 @@ mod tests {
     fn max_ply_above_127_panics() {
         Position::new(MATE_IN_2_FEN.to_string(), 129);
     }
+
+    /// Chest 3.19 missed this mate due to a bug in its `fac` (fatal anti-check)
+    /// pruning. We must always find it correctly. The mate is Qxd1+, and no
+    /// defender ordering or pruning we add may lose it.
+    #[test]
+    fn fac_canary_chest_missed_mate() {
+        let p = Position::new("8/8/8/8/8/8/4KP2/R1Qn3k w - - 0 1".to_string(), 3);
+        assert_eq!(p.mate_distance(), Some(3), "Chest's missed mate must be found");
+    }
+
 }
