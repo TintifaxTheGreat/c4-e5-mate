@@ -6,7 +6,7 @@ use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{Board, GameStatus, Move};
 use std::cell::Cell;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -545,48 +545,147 @@ impl Position {
         self.misses.set(self.misses.get() + 1);
 
         let result: Option<usize> = if is_alpha {
-            let mut min_d = usize::MAX;
-            let mut done = 0u64;
-            let evaluate = |mv: Move| {
+            if ply == 0 && self.threads > 1 && remaining >= 7 {
+                // YBWC: collect all root moves, search the first alone to get
+                // the narrowing bound, then par_iter the rest.
+                let mut moves: Vec<Move> = Vec::new();
+                self.for_each_alpha_move(board, remaining, |mv| moves.push(mv));
                 if tracked {
-                    done += 1;
-                    self.published_done[ply].store(done, Ordering::Relaxed);
-                    for deeper in (ply + 1)..PROGRESS_PLIES {
-                        self.published_total[deeper].store(0, Ordering::Relaxed);
+                    self.publish_progress(ply, 0, moves.len() as u64);
+                }
+                let mut min_d = usize::MAX;
+                // First move: sequential, establishes the bound.
+                if !moves.is_empty() {
+                    let first_mv = moves[0];
+                    if tracked {
+                        self.published_done[ply].fetch_add(1, Ordering::Relaxed);
+                        for deeper in (ply + 1)..PROGRESS_PLIES {
+                            self.published_total[deeper].store(0, Ordering::Relaxed);
+                        }
+                    }
+                    let mut child = board.clone();
+                    child.play_unchecked(first_mv);
+                    if !self.forced || !child.checkers().is_empty() {
+                        let timed = self.profile_root;
+                        let started = timed.then(Instant::now);
+                        let outcome = self.eval_node(&child, false, remaining - 1, cache, ply + 1);
+                        if let Some(t) = started {
+                            self.root_profile.borrow_mut().push((first_mv, t.elapsed()));
+                        }
+                        if let Some(d) = outcome {
+                            if d < min_d {
+                                min_d = d;
+                            }
+                        }
                     }
                 }
-                let mut child = board.clone();
-                child.play_unchecked(mv);
-                if self.forced && child.checkers().is_empty() {
-                    return;
+                // Remaining moves: parallel, sharing the proven bound.
+                if moves.len() > 1 {
+                    let shared_min = Arc::new(AtomicUsize::new(min_d));
+                    // Pre-build (child board, worker) pairs; None child = forced filter.
+                    let tail_work: Vec<(Move, Option<Board>, Self)> = moves[1..]
+                        .iter()
+                        .map(|&mv| {
+                            let mut child = board.clone();
+                            child.play_unchecked(mv);
+                            if self.forced && child.checkers().is_empty() {
+                                (mv, None, self.worker_clone())
+                            } else {
+                                (mv, Some(child), self.worker_clone())
+                            }
+                        })
+                        .collect();
+                    use rayon::prelude::*;
+                    let results: Vec<(Option<usize>, Self)> =
+                        tail_work.into_par_iter().map(|(mv, child_opt, worker)| {
+                            if tracked {
+                                worker.published_done[ply].fetch_add(1, Ordering::Relaxed);
+                                for deeper in (ply + 1)..PROGRESS_PLIES {
+                                    worker.published_total[deeper].store(0, Ordering::Relaxed);
+                                }
+                            }
+                            let outcome = if let Some(child) = child_opt {
+                                let cur = shared_min.load(Ordering::Relaxed);
+                                let horizon = if cur == usize::MAX {
+                                    remaining - 1
+                                } else {
+                                    cur.saturating_sub(1)
+                                };
+                                let timed = worker.profile_root;
+                                let started = timed.then(Instant::now);
+                                let out = worker.eval_node(&child, false, horizon, cache, ply + 1);
+                                if let Some(t) = started {
+                                    worker.root_profile.borrow_mut().push((mv, t.elapsed()));
+                                }
+                                if let Some(d) = out {
+                                    shared_min.fetch_min(d, Ordering::Relaxed);
+                                }
+                                out
+                            } else {
+                                None
+                            };
+                            (outcome, worker)
+                        })
+                        .collect();
+                    for (outcome, worker) in results {
+                        self.absorb_stats(&worker);
+                        if let Some(d) = outcome {
+                            if d < min_d {
+                                min_d = d;
+                            }
+                        }
+                    }
                 }
-                let horizon = if min_d == usize::MAX {
-                    remaining - 1
+                if min_d == usize::MAX {
+                    None
                 } else {
-                    min_d.saturating_sub(1)
-                };
-                let timed = self.profile_root && ply == 0;
-                let started = timed.then(Instant::now);
-                let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
-                if let Some(t) = started {
-                    self.root_profile.borrow_mut().push((mv, t.elapsed()));
+                    Some(min_d + 1)
                 }
-                if let Some(d) = outcome {
-                    if d < min_d {
-                        min_d = d;
-                    }
-                }
-            };
-            if tracked {
-                let mut total = 0usize;
-                self.for_each_alpha_move(board, remaining, |_| total += 1);
-                self.publish_progress(ply, 0, total as u64);
-            }
-            self.for_each_alpha_move(board, remaining, evaluate);
-            if min_d == usize::MAX {
-                None
             } else {
-                Some(min_d + 1)
+                // Sequential path — identical to original.
+                let mut min_d = usize::MAX;
+                let mut done = 0u64;
+                let evaluate = |mv: Move| {
+                    if tracked {
+                        done += 1;
+                        self.published_done[ply].store(done, Ordering::Relaxed);
+                        for deeper in (ply + 1)..PROGRESS_PLIES {
+                            self.published_total[deeper].store(0, Ordering::Relaxed);
+                        }
+                    }
+                    let mut child = board.clone();
+                    child.play_unchecked(mv);
+                    if self.forced && child.checkers().is_empty() {
+                        return;
+                    }
+                    let horizon = if min_d == usize::MAX {
+                        remaining - 1
+                    } else {
+                        min_d.saturating_sub(1)
+                    };
+                    let timed = self.profile_root && ply == 0;
+                    let started = timed.then(Instant::now);
+                    let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
+                    if let Some(t) = started {
+                        self.root_profile.borrow_mut().push((mv, t.elapsed()));
+                    }
+                    if let Some(d) = outcome {
+                        if d < min_d {
+                            min_d = d;
+                        }
+                    }
+                };
+                if tracked {
+                    let mut total = 0usize;
+                    self.for_each_alpha_move(board, remaining, |_| total += 1);
+                    self.publish_progress(ply, 0, total as u64);
+                }
+                self.for_each_alpha_move(board, remaining, evaluate);
+                if min_d == usize::MAX {
+                    None
+                } else {
+                    Some(min_d + 1)
+                }
             }
         } else {
             let mut max_d = 0;
