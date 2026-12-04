@@ -480,11 +480,22 @@ impl Position {
     /// score divided by `DELAY_DISCOUNT` (minimum 1), so it is searched
     /// earlier. Detection intersects the piece's attacks from the reply's
     /// destination with its attacks from the attacking king, current occupancy.
-    /// At 2/3/4, discount 2 was best: 14,521,753 against 16,527,161 with the
-    /// term off, a 12.1% net win driven by the biggest cases. Some cases get
-    /// worse (`m9-a` 2,014,415 to 2,922,494, `m12-c` 115,917 to 296,093); that
-    /// is the accepted trade, not a regression. The 3/5/7 sweep also chose 2,
-    /// 16,375,561 to 12,993,347.
+    /// The term is skipped in forced mode: the mode already restricts the
+    /// attacker to checks, so a defender check threat adds little, and the
+    /// reordering measured 38.8% worse on the 31-ply forced case. At 2/3/4,
+    /// discount 2 was best: 14,521,753 before pawns and 14,466,733 with them,
+    /// against 16,527,161 term-off, a 12.5% net win driven by the biggest cases.
+    /// Some cases get worse (`m9-a` 2,014,415 to 2,922,494, `m12-c` 115,917 to
+    /// 296,093); that is the accepted trade, not a regression. The 3/5/7 sweep
+    /// also chose 2, 16,375,561 to 12,993,347.
+    ///
+    /// Pawns are covered too. Their checking squares are the attacker's pawn
+    /// attacks from its own king, and reachability uses the defender pawn's push
+    /// targets, not its attack set, because pawns attack diagonally but move
+    /// straight; promotions are excluded. Measured: `m12-b` -33%, `corpus_111`
+    /// -2.9%, `dense-13` -2.8%, total -0.38%. The hypothesis that motivated it
+    /// failed: it was added to fix the `m9-a` and `m12-c` regressions, and those
+    /// did not move.
     ///
     /// Both outcomes are recorded. A success sets the exact distance; a failure
     /// raises `failed_depth` to the horizon just searched, since searching the
@@ -728,6 +739,7 @@ impl Position {
             let check_from_bishop = get_bishop_moves(att_king, occ);
             let check_from_rook = get_rook_moves(att_king, occ);
             let check_from_queen = check_from_bishop | check_from_rook;
+            let check_from_pawn = get_pawn_attacks(att_king, att);
 
             let mut scored: Vec<(i32, Move)> = Vec::new();
             board.generate_moves(|mv_list| {
@@ -778,10 +790,44 @@ impl Position {
                                     & check_from_queen)
                                     .is_empty()
                             }
+                            Some(Piece::Pawn) if mv.promotion.is_none() => {
+                                let def = board.side_to_move();
+                                let r = mv.to.rank() as usize;
+                                let f = mv.to.file();
+                                let (fwd_r, start_r, last_r) = if def == Color::White {
+                                    (r.checked_add(1), 1usize, 7usize)
+                                } else {
+                                    (r.checked_sub(1), 6usize, 0usize)
+                                };
+                                let mut found = false;
+                                if let Some(fr) = fwd_r {
+                                    if fr < 8 && fr != last_r {
+                                        let single = Square::new(f, Rank::index(fr));
+                                        if !occ.has(single) {
+                                            found = check_from_pawn.has(single);
+                                            if r == start_r {
+                                                let dfr = if def == Color::White {
+                                                    fr + 1
+                                                } else {
+                                                    fr.wrapping_sub(1)
+                                                };
+                                                if dfr < 8 {
+                                                    let double =
+                                                        Square::new(f, Rank::index(dfr));
+                                                    found = found
+                                                        || (!occ.has(double)
+                                                            && check_from_pawn.has(double));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                found
+                            }
                             _ => false,
                         };
                         let score = att_breadth * breadth_priority;
-                        if delayed_check_setup {
+                        if !self.forced && delayed_check_setup {
                             (score / DELAY_DISCOUNT).max(1)
                         } else {
                             score

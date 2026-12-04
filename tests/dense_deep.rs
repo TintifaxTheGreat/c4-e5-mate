@@ -59,7 +59,7 @@ const CASES: &[Case] = &[
         mate_moves: 10,
         pieces: 26,
         nodes: 2_552,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -68,7 +68,7 @@ const CASES: &[Case] = &[
         mate_moves: 12,
         pieces: 16,
         nodes: 38_001,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -77,7 +77,7 @@ const CASES: &[Case] = &[
         mate_moves: 10,
         pieces: 16,
         nodes: 67_342,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -85,8 +85,8 @@ const CASES: &[Case] = &[
         fen: "8/3P1p1p/1p3P1P/pPp5/k1P1p3/1pP5/1P2P3/K7 w - -",
         mate_moves: 12,
         pieces: 17,
-        nodes: 139_035,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 93_055,
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -95,7 +95,7 @@ const CASES: &[Case] = &[
         mate_moves: 8,
         pieces: 17,
         nodes: 1_139_570,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -104,7 +104,7 @@ const CASES: &[Case] = &[
         mate_moves: 9,
         pieces: 17,
         nodes: 2_922_494,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -112,8 +112,8 @@ const CASES: &[Case] = &[
         fen: "1n4br/5p1k/p4p1P/p1p2p1K/P1P2p1P/5P2/3N3P/8 w - -",
         mate_moves: 11,
         pieces: 19,
-        nodes: 806_465,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 784_336,
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -122,7 +122,7 @@ const CASES: &[Case] = &[
         mate_moves: 8,
         pieces: 18,
         nodes: 1_155_269,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -130,8 +130,8 @@ const CASES: &[Case] = &[
         fen: "8/1p1p1p2/3P1P2/PP3p2/p4P1p/2p2P1k/P1P3pB/6K1 w - -",
         mate_moves: 11,
         pieces: 19,
-        nodes: 3_240_848,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 3_236_632,
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -139,8 +139,8 @@ const CASES: &[Case] = &[
         fen: "8/3p1p1p/3P1P1P/8/4B1p1/2p1p1P1/p1p1P1R1/kbK5 w - -",
         mate_moves: 12,
         pieces: 18,
-        nodes: 296_093,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 296_313,
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -148,8 +148,8 @@ const CASES: &[Case] = &[
         fen: "1b2r3/2B2n2/k2P2b1/3n2Pp/3P3P/2P1qBK1/2Q1p3/8 w - -",
         mate_moves: 8,
         pieces: 18,
-        nodes: 380_576,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 379_966,
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 180.0,
     },
     Case {
@@ -157,8 +157,8 @@ const CASES: &[Case] = &[
         fen: "8/3p4/4p3/N5pr/3p4/pK3p2/rpp3b1/kqbn4 w - -",
         mate_moves: 10,
         pieces: 17,
-        nodes: 4_333_508,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 4_351_203,
+        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
         budget_secs: 180.0,
     },
 ];
