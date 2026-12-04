@@ -265,9 +265,12 @@ impl Position {
     ///
     /// Captures are ordered by the captured piece's pseudo-legal move count
     /// (most mobile piece captured first), then non-captures follow in
-    /// generator order. This is the first stage of Chest's `sort_weighted`
-    /// heuristic. Requires a full attacker move count pass once per defender
-    /// node. Node counts change; re-baseline all suites before comparing.
+    /// generator order. The rationale: a defender node fails as soon as one
+    /// reply survives, so the cheapest search examines the most threatening
+    /// reply first, and taking the attacker's most mobile piece removes the
+    /// most of its mating potential. Requires a full attacker move count pass
+    /// once per defender node. Node counts change; re-baseline all suites
+    /// before comparing.
     pub fn with_weighted_defender_sort(mut self) -> Self {
         self.weighted_defender_sort = true;
         self
@@ -736,59 +739,59 @@ impl Position {
                 let att_bb = board.colors(att);
                 let (att_total, att_counts) = att_move_counts(board, att);
 
-                let mut moves: Vec<Move> = Vec::new();
-                board.generate_moves(|mv_list| { for mv in mv_list { moves.push(mv); } false });
-
-                if tracked {
-                    self.publish_progress(ply, 0, moves.len() as u64);
-                }
-
-                // One check_masks call per node: covers all check candidates with
-                // four bitboard operations on att_king instead of 2-4 ray lookups
-                // per move.  The mask is a superset so some quiet moves score as
-                // check candidates — wrong order for those, not wrong answer.
-                let masks = check_masks(board);
-
-                moves.sort_unstable_by_key(|&mv| {
-                    let is_cap = att_bb.has(mv.to);
-                    // Two bitboard membership tests replace the per-move ray lookups.
-                    if masks.sources.has(mv.from) || masks.dests.has(mv.to) {
-                        // Check candidate: v = how many squares att king can physically
-                        // move to; v2 = piece-type constant reflecting response width.
-                        let att_after = if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
-                        let v = (get_king_moves(att_king) & !att_after).len().max(1) as i32;
-                        let piece = mv.promotion
-                            .or_else(|| board.piece_on(mv.from))
-                            .unwrap_or(Piece::Pawn);
-                        let base_v2: i32 = match piece {
-                            Piece::Queen => 3,
-                            Piece::Rook  => 5,
-                            _            => 7,
-                        };
-                        let v2 = if is_cap {
-                            let cap_mat: i32 = match board.piece_on(mv.to) {
-                                Some(Piece::Queen)  => 9,
-                                Some(Piece::Rook)   => 5,
-                                Some(Piece::Bishop) | Some(Piece::Knight) => 3,
-                                Some(Piece::Pawn)   => 1,
-                                _ => 0,
+                // Collect moves and score them in one pass: each score is computed
+                // exactly once.  sort_unstable_by_key calls its closure twice per
+                // comparison (O(n log n) total); by precomputing scores we reduce
+                // that to O(n) calls and sort by a cheap integer key.
+                let mut scored: Vec<(i32, Move)> = Vec::new();
+                board.generate_moves(|mv_list| {
+                    for mv in mv_list {
+                        let is_cap = att_bb.has(mv.to);
+                        let score = if let Some(ck_piece) =
+                            gives_direct_check(mv, board, att_king, att)
+                        {
+                            let att_after =
+                                if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
+                            let v =
+                                (get_king_moves(att_king) & !att_after).len().max(1) as i32;
+                            let base_v2: i32 = match ck_piece {
+                                Piece::Queen => 3,
+                                Piece::Rook  => 5,
+                                _            => 7,
                             };
-                            (base_v2 - cap_mat / 3).max(1)
+                            let v2 = if is_cap {
+                                let cap_mat: i32 = match board.piece_on(mv.to) {
+                                    Some(Piece::Queen)  => 9,
+                                    Some(Piece::Rook)   => 5,
+                                    Some(Piece::Bishop) | Some(Piece::Knight) => 3,
+                                    Some(Piece::Pawn)   => 1,
+                                    _ => 0,
+                                };
+                                (base_v2 - cap_mat / 3).max(1)
+                            } else {
+                                base_v2
+                            };
+                            v * v2
                         } else {
-                            base_v2
+                            let v = (att_total as i32
+                                - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
+                            .max(1);
+                            let v2 = (v * 7 / 8).max(1);
+                            v * v2
                         };
-                        return v * v2;
+                        scored.push((score, mv));
                     }
-                    // Non-check candidate: subtract captured piece's mobility.
-                    let v = (att_total as i32
-                        - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
-                    .max(1);
-                    let v2 = (v * 7 / 8).max(1);
-                    v * v2
+                    false
                 });
 
+                if tracked {
+                    self.publish_progress(ply, 0, scored.len() as u64);
+                }
+
+                scored.sort_unstable_by_key(|&(k, _)| k);
+
                 let mut done = 0u64;
-                for mv in &moves {
+                for (_, mv) in &scored {
                     if tracked {
                         done += 1;
                         self.published_done[ply].store(done, Ordering::Relaxed);
@@ -1339,6 +1342,28 @@ fn read_vm_hwm_kb() -> Option<usize> {
 
 /// Counts pseudo-legal move destinations for each attacker piece.
 ///
+/// Returns the type of piece that gives a **direct** check if `mv` is played,
+/// or `None` if the move does not give a direct check to `att_king`.
+///
+/// Only direct checks are detected (the moving piece attacks the king from
+/// its destination).  Discovery checks are deferred to a later sort term.
+fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> Option<Piece> {
+    let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
+    let piece = mv.promotion.or_else(|| board.piece_on(mv.from))?;
+    let checks = match piece {
+        Piece::Knight => get_knight_moves(att_king).has(mv.to),
+        Piece::Bishop => get_bishop_moves(att_king, occ_after).has(mv.to),
+        Piece::Rook   => get_rook_moves(att_king, occ_after).has(mv.to),
+        Piece::Queen  => {
+            (get_bishop_moves(att_king, occ_after) | get_rook_moves(att_king, occ_after))
+                .has(mv.to)
+        }
+        Piece::Pawn   => get_pawn_attacks(att_king, att).has(mv.to),
+        Piece::King   => false,
+    };
+    if checks { Some(piece) } else { None }
+}
+
 /// Returns `(total, per_square)` where `per_square[sq as usize]` is the
 /// count for the piece at `sq`. Pieces at empty squares return 0. The count
 /// is used by the weighted defender sort to order captures by the mobility
@@ -1753,13 +1778,15 @@ mod tests {
         Position::new(MATE_IN_2_FEN.to_string(), 129);
     }
 
-    /// Chest 3.19 missed this mate due to a bug in its `fac` (fatal anti-check)
-    /// pruning. We must always find it correctly. The mate is Qxd1+, and no
-    /// defender ordering or pruning we add may lose it.
+    /// Regression canary for defender-side ordering and pruning.
+    ///
+    /// A mature specialist solver once shipped a bug that lost this mate, so it
+    /// is a known-tricky position for exactly the kind of heuristics we add at
+    /// defender nodes. The mate is `Qxd1+`; no ordering or pruning may lose it.
     #[test]
-    fn fac_canary_chest_missed_mate() {
+    fn defender_heuristic_canary_known_tricky_mate() {
         let p = Position::new("8/8/8/8/8/8/4KP2/R1Qn3k w - - 0 1".to_string(), 3);
-        assert_eq!(p.mate_distance(), Some(3), "Chest's missed mate must be found");
+        assert_eq!(p.mate_distance(), Some(3), "known-tricky mate must be found");
     }
 
 }

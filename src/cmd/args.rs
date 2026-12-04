@@ -29,6 +29,7 @@ pub(crate) struct FenOptions {
     pub(crate) stats: bool,
     pub(crate) memo_mb: Option<usize>,
     pub(crate) forced: bool,
+    pub(crate) weighted_defender: bool,
     pub(crate) profile_root: bool,
     pub(crate) max_time: Option<f64>,
     /// Number of threads for root-move evaluation. 1 = deterministic baseline.
@@ -50,7 +51,7 @@ pub(crate) struct EpdOptions {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS] [--threads N]"
+        "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS] [--threads N] [--weighted-defender]"
     );
     eprintln!(
         "       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS] [--memo-mb N] [--threads N]"
@@ -81,6 +82,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
     let mut stats = false;
     let mut memo_mb: Option<usize> = None;
     let mut forced = false;
+    let mut weighted_defender = false;
     let mut profile_root = false;
     let mut max_time: Option<f64> = None;
     let mut threads: usize = 1;
@@ -172,6 +174,14 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                     return Err("--forced belongs to --fen mode, not --epd mode".to_string());
                 }
                 forced = true;
+            }
+            "--weighted-defender" => {
+                if epd_file.is_some() {
+                    return Err(
+                        "--weighted-defender belongs to --fen mode, not --epd mode".to_string(),
+                    );
+                }
+                weighted_defender = true;
             }
             "--profile-root" => {
                 if epd_file.is_some() {
@@ -272,6 +282,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 stats,
                 memo_mb,
                 forced,
+                weighted_defender,
                 profile_root,
                 max_time,
                 threads,
