@@ -25,6 +25,11 @@ pub(crate) const UNTRACKED_PLY: usize = usize::MAX / 2;
 /// nodes per second this publishes often enough to look continuous.
 const NODE_PUBLISH_INTERVAL: u64 = 65_536;
 
+/// Divisor applied to a defender reply's score when the reply sets up a check
+/// for the next ply. A lower score is searched first, so the discount promotes
+/// replies that constrain the attacker. Set to 1 to disable the term.
+const DELAY_DISCOUNT: i32 = 2;
+
 /// How many plies below the root report move-by-move progress. Two gives the
 /// bar roughly a few hundred steps instead of a few dozen, which matters
 /// because a single root move can hold most of a depth's work.
@@ -463,6 +468,23 @@ impl Position {
     /// shorter mate needs *less* horizon, so lowering the bound can never prune
     /// one away.
     ///
+    /// The defender's reply score is a priority: lower is searched first.
+    /// Piece-type weights matter: flat 1/1/1 cost 30.5% over 3/5/7. The order
+    /// matters more than the values: ascending queen, rook, minor beats
+    /// descending by about 26% (C 20,688,718, F 20,716,080). The shipping set is
+    /// 2/3/4; 3/5/7 measured 0.93% better on the 12-case total, and that near
+    /// equivalence is why 2/3/4 was chosen. Totals sum nodes over the 12
+    /// `dense_deep` cases, measured 2026-12-04.
+    ///
+    /// A non-checking reply that could check the attacker next ply has its
+    /// score divided by `DELAY_DISCOUNT` (minimum 1), so it is searched
+    /// earlier. Detection intersects the piece's attacks from the reply's
+    /// destination with its attacks from the attacking king, current occupancy.
+    /// Sweep 2026-12-04 over the 12 `dense_deep` cases, at 3/5/7: discount
+    /// 1/2/4/8/16 totalled 16,375,561 / 12,993,347 / 21,161,030 / 35,582,593 /
+    /// 57,602,427; 2 is best, `m10-c` from 5,364,058 to 2,536,287 and `m9-a`
+    /// from 1,936,548 to 2,869,465. The term is disabled pending a decision.
+    ///
     /// Both outcomes are recorded. A success sets the exact distance; a failure
     /// raises `failed_depth` to the horizon just searched, since searching the
     /// same position again no deeper cannot find anything new. A failure under a
@@ -700,6 +722,11 @@ impl Position {
             let att_king = board.king(att);
             let att_bb = board.colors(att);
             let (att_total, att_counts) = att_move_counts(board, att);
+            let occ = board.occupied();
+            let check_from_knight = get_knight_moves(att_king);
+            let check_from_bishop = get_bishop_moves(att_king, occ);
+            let check_from_rook = get_rook_moves(att_king, occ);
+            let check_from_queen = check_from_bishop | check_from_rook;
 
             let mut scored: Vec<(i32, Move)> = Vec::new();
             board.generate_moves(|mv_list| {
@@ -710,14 +737,14 @@ impl Position {
                     {
                         let att_after =
                             if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
-                        let v =
+                        let att_king_escapes =
                             (get_king_moves(att_king) & !att_after).len().max(1) as i32;
-                        let base_v2: i32 = match ck_piece {
-                            Piece::Queen => 3,
-                            Piece::Rook  => 5,
-                            _            => 7,
+                        let base_check_priority: i32 = match ck_piece {
+                            Piece::Queen => 2,
+                            Piece::Rook  => 3,
+                            _            => 4,
                         };
-                        let v2 = if is_cap {
+                        let check_priority = if is_cap {
                             let cap_mat: i32 = match board.piece_on(mv.to) {
                                 Some(Piece::Queen)  => 9,
                                 Some(Piece::Rook)   => 5,
@@ -725,17 +752,39 @@ impl Position {
                                 Some(Piece::Pawn)   => 1,
                                 _ => 0,
                             };
-                            (base_v2 - cap_mat / 3).max(1)
+                            (base_check_priority - cap_mat / 3).max(1)
                         } else {
-                            base_v2
+                            base_check_priority
                         };
-                        v * v2
+                        att_king_escapes * check_priority
                     } else {
-                        let v = (att_total as i32
+                        let att_breadth = (att_total as i32
                             - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
                         .max(1);
-                        let v2 = (v * 7 / 8).max(1);
-                        v * v2
+                        let breadth_priority = (att_breadth * 7 / 8).max(1);
+                        let delayed_check_setup = match board.piece_on(mv.from) {
+                            Some(Piece::Knight) => {
+                                !(get_knight_moves(mv.to) & check_from_knight).is_empty()
+                            }
+                            Some(Piece::Bishop) => {
+                                !(get_bishop_moves(mv.to, occ) & check_from_bishop).is_empty()
+                            }
+                            Some(Piece::Rook) => {
+                                !(get_rook_moves(mv.to, occ) & check_from_rook).is_empty()
+                            }
+                            Some(Piece::Queen) => {
+                                !((get_bishop_moves(mv.to, occ) | get_rook_moves(mv.to, occ))
+                                    & check_from_queen)
+                                    .is_empty()
+                            }
+                            _ => false,
+                        };
+                        let score = att_breadth * breadth_priority;
+                        if delayed_check_setup {
+                            (score / DELAY_DISCOUNT).max(1)
+                        } else {
+                            score
+                        }
                     };
                     scored.push((score, mv));
                 }
