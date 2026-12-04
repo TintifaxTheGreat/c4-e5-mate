@@ -480,10 +480,11 @@ impl Position {
     /// score divided by `DELAY_DISCOUNT` (minimum 1), so it is searched
     /// earlier. Detection intersects the piece's attacks from the reply's
     /// destination with its attacks from the attacking king, current occupancy.
-    /// Sweep 2026-12-04 over the 12 `dense_deep` cases, at 3/5/7: discount
-    /// 1/2/4/8/16 totalled 16,375,561 / 12,993,347 / 21,161,030 / 35,582,593 /
-    /// 57,602,427; 2 is best, `m10-c` from 5,364,058 to 2,536,287 and `m9-a`
-    /// from 1,936,548 to 2,869,465. The term is disabled pending a decision.
+    /// At 2/3/4, discount 2 was best: 14,521,753 against 16,527,161 with the
+    /// term off, a 12.1% net win driven by the biggest cases. Some cases get
+    /// worse (`m9-a` 2,014,415 to 2,922,494, `m12-c` 115,917 to 296,093); that
+    /// is the accepted trade, not a regression. The 3/5/7 sweep also chose 2,
+    /// 16,375,561 to 12,993,347.
     ///
     /// Both outcomes are recorded. A success sets the exact distance; a failure
     /// raises `failed_depth` to the horizon just searched, since searching the
