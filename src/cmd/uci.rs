@@ -22,6 +22,23 @@ const UCI_TIME_BOUNDED_PLY: usize = MAX_TABLE_PLY;
 /// hanging a GUI being the worse failure.
 const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
 
+/// Minimum transposition table size in megabytes accepted from a GUI.
+const HASH_MIN_MB: usize = 1;
+
+/// Maximum transposition table size in megabytes accepted from a GUI.
+const HASH_MAX_MB: usize = 1024;
+
+/// Maximum number of principal variations accepted from a GUI.
+const MULTIPV_MAX: usize = 218;
+
+/// Maximum thread count declared to a GUI.
+///
+/// A machine-dependent maximum makes a GUI config file non-portable, and a GUI
+/// may send a stored value before reading the declared range. A fixed 1024 is
+/// the conventional declaration; oversubscription is the caller's choice, so no
+/// extra clamp against the core count is applied.
+const THREADS_MAX: usize = 1024;
+
 /// The limits parsed from a `go` command.
 struct GoLimits {
     mate_ply: Option<usize>,
@@ -90,6 +107,40 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
         movetime_ms,
         infinite,
     }
+}
+
+/// Parses the arguments of a `setoption` command.
+///
+/// Returns `(name, value)`. The name is every token after the literal `name` up
+/// to the first literal `value`, joined with single spaces, so multi-word names
+/// such as `Clear Hash` survive. The value is every token after `value`, joined
+/// with single spaces; no `value` token, or nothing after it, yields `None`.
+/// Returns `None` if `name` is absent or has no tokens after it.
+fn parse_setoption(mut args: SplitWhitespace) -> Option<(String, Option<String>)> {
+    if args.next()? != "name" {
+        return None;
+    }
+    let mut name_tokens: Vec<&str> = Vec::new();
+    let mut value_tokens: Vec<&str> = Vec::new();
+    let mut in_value = false;
+    for token in args {
+        if in_value {
+            value_tokens.push(token);
+        } else if token == "value" {
+            in_value = true;
+        } else {
+            name_tokens.push(token);
+        }
+    }
+    if name_tokens.is_empty() {
+        return None;
+    }
+    let value = if value_tokens.is_empty() {
+        None
+    } else {
+        Some(value_tokens.join(" "))
+    };
+    Some((name_tokens.join(" "), value))
 }
 
 /// A UCI interface for a chess GUI.
@@ -400,15 +451,14 @@ impl Uci {
     /// was measured and gains nothing over the default on any tested position.
     fn send_options(&self) {
         self.send_string(&format!(
-            "option name Hash type spin default {} min 1 max 1024",
+            "option name Hash type spin default {} min {HASH_MIN_MB} max {HASH_MAX_MB}",
             c4_e5_mate::mate_finder::memo::default_memo_mb()
         ));
-        self.send_string("option name MultiPV type spin default 1 min 1 max 218");
-        let max_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(64);
         self.send_string(&format!(
-            "option name Threads type spin default 1 min 1 max {max_threads}"
+            "option name MultiPV type spin default 1 min 1 max {MULTIPV_MAX}"
+        ));
+        self.send_string(&format!(
+            "option name Threads type spin default 1 min 1 max {THREADS_MAX}"
         ));
     }
 
@@ -424,51 +474,53 @@ impl Uci {
 
     /// UCI `setoption` command.
     ///
-    /// Tolerant parse: skip the literal `name`, read the id, skip the literal
-    /// `value`, read the value. Unknown names are ignored silently.
-    fn setoption(&mut self, mut args: SplitWhitespace) {
-        let name = match args.next() {
-            Some("name") => args.next(),
-            _ => return,
-        };
-        let name = match name {
-            Some(n) => n.to_string(),
+    /// Parses multi-word names, clamps numeric values into range, and ignores
+    /// unknown names silently. A missing or unparseable value leaves the field
+    /// unchanged.
+    fn setoption(&mut self, args: SplitWhitespace) {
+        let (name, value) = match parse_setoption(args) {
+            Some(parsed) => parsed,
             None => return,
         };
-        args.next();
-        let value = args.next();
 
         if name.eq_ignore_ascii_case("Hash") {
-            match value.and_then(|v| v.parse::<usize>().ok()) {
-                Some(mb) if (1..=1024).contains(&mb) => {
-                    self.hash_mb = Some(mb);
+            match value.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) => {
+                    let clamped = n.clamp(HASH_MIN_MB, HASH_MAX_MB);
+                    if clamped != n {
+                        self.send_string(&format!("info string Hash clamped to {clamped}"));
+                    }
+                    self.hash_mb = Some(clamped);
                 }
-                _ => {
-                    self.send_string("info string Hash must be between 1 and 1024");
-                }
+                None => self.send_string(&format!(
+                    "info string Hash needs an integer between {HASH_MIN_MB} and {HASH_MAX_MB}"
+                )),
             }
         } else if name.eq_ignore_ascii_case("MultiPV") {
-            match value.and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) if n >= 1 => {
-                    self.multipv = n.min(218);
+            match value.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) => {
+                    let clamped = n.clamp(1, MULTIPV_MAX);
+                    if clamped != n {
+                        self.send_string(&format!("info string MultiPV clamped to {clamped}"));
+                    }
+                    self.multipv = clamped;
                 }
-                _ => {
-                    self.send_string("info string MultiPV must be between 1 and 218");
-                }
+                None => self.send_string(&format!(
+                    "info string MultiPV needs an integer between 1 and {MULTIPV_MAX}"
+                )),
             }
         } else if name.eq_ignore_ascii_case("Threads") {
-            let max = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(64);
-            match value.and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) if n >= 1 && n <= max => {
-                    self.threads = n;
+            match value.as_deref().and_then(|v| v.parse::<usize>().ok()) {
+                Some(n) => {
+                    let clamped = n.clamp(1, THREADS_MAX);
+                    if clamped != n {
+                        self.send_string(&format!("info string Threads clamped to {clamped}"));
+                    }
+                    self.threads = clamped;
                 }
-                _ => {
-                    self.send_string(&format!(
-                        "info string Threads must be between 1 and {max}"
-                    ));
-                }
+                None => self.send_string(&format!(
+                    "info string Threads needs an integer between 1 and {THREADS_MAX}"
+                )),
             }
         }
     }
@@ -507,6 +559,18 @@ mod tests {
         let mut args = cmd.split_whitespace();
         assert_eq!(args.next(), Some("go"));
         parse_go(args)
+    }
+
+    fn parse_setoption_cmd(cmd: &str) -> Option<(String, Option<String>)> {
+        let mut args = cmd.split_whitespace();
+        assert_eq!(args.next(), Some("setoption"));
+        parse_setoption(args)
+    }
+
+    fn apply_setoption(uci: &mut Uci, cmd: &str) {
+        let mut args = cmd.split_whitespace();
+        assert_eq!(args.next(), Some("setoption"));
+        uci.setoption(args);
     }
 
     #[test]
@@ -629,5 +693,119 @@ mod tests {
     fn position_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<Position>();
+    }
+
+    #[test]
+    fn setoption_parses_simple_name_and_value() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Hash value 64"),
+            Some(("Hash".to_string(), Some("64".to_string())))
+        );
+    }
+
+    #[test]
+    fn setoption_parses_multi_word_name_without_value() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Clear Hash"),
+            Some(("Clear Hash".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn setoption_parses_multi_word_name_with_value() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Clear Hash value 1"),
+            Some(("Clear Hash".to_string(), Some("1".to_string())))
+        );
+    }
+
+    #[test]
+    fn setoption_requires_name_token() {
+        assert_eq!(parse_setoption_cmd("setoption Hash value 64"), None);
+    }
+
+    #[test]
+    fn setoption_requires_name_after_token() {
+        assert_eq!(parse_setoption_cmd("setoption name"), None);
+    }
+
+    #[test]
+    fn setoption_missing_value_after_token_is_none() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Hash value"),
+            Some(("Hash".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn hash_within_range_is_stored() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value 64");
+        assert_eq!(uci.hash_mb, Some(64));
+    }
+
+    #[test]
+    fn hash_above_max_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value 99999");
+        assert_eq!(uci.hash_mb, Some(HASH_MAX_MB));
+    }
+
+    #[test]
+    fn hash_below_min_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value 0");
+        assert_eq!(uci.hash_mb, Some(HASH_MIN_MB));
+    }
+
+    #[test]
+    fn threads_within_range_is_stored() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Threads value 8");
+        assert_eq!(uci.threads, 8);
+    }
+
+    #[test]
+    fn threads_below_min_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Threads value 0");
+        assert_eq!(uci.threads, 1);
+    }
+
+    #[test]
+    fn threads_above_max_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Threads value 99999");
+        assert_eq!(uci.threads, THREADS_MAX);
+    }
+
+    #[test]
+    fn setoption_name_is_case_insensitive() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name threads value 4");
+        assert_eq!(uci.threads, 4);
+    }
+
+    #[test]
+    fn multipv_above_max_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name MultiPV value 500");
+        assert_eq!(uci.multipv, MULTIPV_MAX);
+    }
+
+    #[test]
+    fn hash_bad_value_leaves_state_unchanged() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value abc");
+        assert_eq!(uci.hash_mb, None);
+    }
+
+    #[test]
+    fn unknown_option_leaves_state_unchanged() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Nonsense value 7");
+        assert_eq!(uci.hash_mb, None);
+        assert_eq!(uci.multipv, 1);
+        assert_eq!(uci.threads, 1);
     }
 }
