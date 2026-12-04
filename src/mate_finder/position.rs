@@ -744,11 +744,15 @@ impl Position {
             let att_bb = board.colors(att);
             let (att_total, att_counts) = att_move_counts(board, att);
             let occ = board.occupied();
-            let check_from_knight = get_knight_moves(att_king);
             let check_from_bishop = get_bishop_moves(att_king, occ);
             let check_from_rook = get_rook_moves(att_king, occ);
-            let check_from_queen = check_from_bishop | check_from_rook;
-            let check_from_pawn = get_pawn_attacks(att_king, att);
+            let check_sources = CheckSources {
+                knight: get_knight_moves(att_king),
+                bishop: check_from_bishop,
+                rook: check_from_rook,
+                queen: check_from_bishop | check_from_rook,
+                pawn: get_pawn_attacks(att_king, att),
+            };
 
             let mut scored: Vec<(i32, Move)> = Vec::new();
             board.generate_moves(|mv_list| {
@@ -791,18 +795,7 @@ impl Position {
                         .max(1);
                         let breadth_priority = (att_breadth * 7 / 8).max(1);
                         let score = att_breadth * breadth_priority;
-                        if !self.forced
-                            && sets_up_check(
-                                mv,
-                                board,
-                                occ,
-                                check_from_knight,
-                                check_from_bishop,
-                                check_from_rook,
-                                check_from_queen,
-                                check_from_pawn,
-                            )
-                        {
+                        if !self.forced && sets_up_check(mv, board, occ, &check_sources) {
                             (score / DELAY_DISCOUNT).max(1)
                         } else {
                             score
@@ -1331,28 +1324,33 @@ fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> 
     }
 }
 
+/// The squares from which each piece type would check the attacking king,
+/// computed once per defender node.
+///
+/// Grouped into named fields rather than passed as five positional `BitBoard`
+/// arguments: transposing two of those at the call site would compile, and
+/// because these values only affect move ordering, no test would fail. The
+/// symptom would be a node-count drift indistinguishable from noise.
+struct CheckSources {
+    knight: BitBoard,
+    bishop: BitBoard,
+    rook: BitBoard,
+    queen: BitBoard,
+    pawn: BitBoard,
+}
+
 /// Returns whether a non-checking defender move lands on a square from which
 /// that piece could check the attacking king on its next move.
 ///
 /// This is an ordering heuristic only, so approximation is safe. The occupancy
 /// consulted is the pre-move occupancy.
-#[allow(clippy::too_many_arguments)]
-fn sets_up_check(
-    mv: Move,
-    board: &Board,
-    occ: BitBoard,
-    check_from_knight: BitBoard,
-    check_from_bishop: BitBoard,
-    check_from_rook: BitBoard,
-    check_from_queen: BitBoard,
-    check_from_pawn: BitBoard,
-) -> bool {
+fn sets_up_check(mv: Move, board: &Board, occ: BitBoard, sources: &CheckSources) -> bool {
     match board.piece_on(mv.from) {
-        Some(Piece::Knight) => !(get_knight_moves(mv.to) & check_from_knight).is_empty(),
-        Some(Piece::Bishop) => !(get_bishop_moves(mv.to, occ) & check_from_bishop).is_empty(),
-        Some(Piece::Rook) => !(get_rook_moves(mv.to, occ) & check_from_rook).is_empty(),
+        Some(Piece::Knight) => !(get_knight_moves(mv.to) & sources.knight).is_empty(),
+        Some(Piece::Bishop) => !(get_bishop_moves(mv.to, occ) & sources.bishop).is_empty(),
+        Some(Piece::Rook) => !(get_rook_moves(mv.to, occ) & sources.rook).is_empty(),
         Some(Piece::Queen) => !((get_bishop_moves(mv.to, occ) | get_rook_moves(mv.to, occ))
-            & check_from_queen)
+            & sources.queen)
             .is_empty(),
         Some(Piece::Pawn) if mv.promotion.is_none() => {
             let def = board.side_to_move();
@@ -1368,7 +1366,7 @@ fn sets_up_check(
                 if fr < 8 && fr != last_r {
                     let single = Square::new(f, Rank::index(fr));
                     if !occ.has(single) {
-                        found = check_from_pawn.has(single);
+                        found = sources.pawn.has(single);
                         if r == start_r {
                             let dfr = if def == Color::White {
                                 fr + 1
@@ -1377,7 +1375,7 @@ fn sets_up_check(
                             };
                             if dfr < 8 {
                                 let double = Square::new(f, Rank::index(dfr));
-                                found = found || (!occ.has(double) && check_from_pawn.has(double));
+                                found = found || (!occ.has(double) && sources.pawn.has(double));
                             }
                         }
                     }
