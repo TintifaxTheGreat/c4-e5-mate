@@ -3,7 +3,10 @@ use super::checks::check_masks;
 use super::checks::validate_check_gen;
 use super::constants::*;
 use super::memo::{Entry, FixedTable, Memo};
-use cozy_chess::{Board, GameStatus, Move};
+use cozy_chess::{
+    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves,
+    Board, Color, GameStatus, Move, Piece, Rank, Square,
+};
 use std::cell::Cell;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -127,6 +130,10 @@ pub struct Position {
     /// Distinct from `running` being false: a deadline that expires after the
     /// search has already finished truncates nothing.
     aborted: Cell<bool>,
+    /// When true, the defender's reply moves are sorted by estimated attacker
+    /// move breadth (captures ordered by captured-piece mobility) rather than
+    /// the default two-pass captures-then-quiet order.
+    weighted_defender_sort: bool,
 }
 
 impl Position {
@@ -179,6 +186,7 @@ impl Position {
             running: Arc::new(AtomicBool::new(true)),
             deadline: None,
             aborted: Cell::new(false),
+            weighted_defender_sort: false,
         }
     }
 
@@ -253,6 +261,18 @@ impl Position {
         self.root_profile.borrow().clone()
     }
 
+    /// Sorts the defender's reply moves by estimated attacker move breadth.
+    ///
+    /// Captures are ordered by the captured piece's pseudo-legal move count
+    /// (most mobile piece captured first), then non-captures follow in
+    /// generator order. This is the first stage of Chest's `sort_weighted`
+    /// heuristic. Requires a full attacker move count pass once per defender
+    /// node. Node counts change; re-baseline all suites before comparing.
+    pub fn with_weighted_defender_sort(mut self) -> Self {
+        self.weighted_defender_sort = true;
+        self
+    }
+
     /// Returns the memo to use for a search, falling back to a default-sized
     /// fixed table when no size has been configured.
     pub(crate) fn memo_for(&self) -> FixedTable {
@@ -314,6 +334,7 @@ impl Position {
             running: Arc::clone(&self.running),
             deadline: self.deadline,
             aborted: Cell::new(false),
+            weighted_defender_sort: self.weighted_defender_sort,
         }
     }
 
@@ -702,18 +723,72 @@ impl Position {
             let mut max_d = 0;
             let mut all_win = true;
             let enemy = board.colors(!board.side_to_move());
-            if tracked {
-                let mut total = 0usize;
-                board.generate_moves(|moves| {
-                    total += moves.len();
-                    false
+
+            if self.weighted_defender_sort {
+                // Sort all defender moves by estimated attacker-response width v*v2.
+                // For captures: v = att_total minus the captured piece's mobility.
+                // For direct checks: v = attacker king escape count, v2 = piece-type
+                //   constant (queen 3, rook 5, B/N 7) reflecting how constrained
+                //   the attacker's reply is.  Capture-checks blend both terms.
+                // Moves are sorted ascending: smallest v*v2 is tried first.
+                let att = !board.side_to_move();
+                let att_king = board.king(att);
+                let att_bb = board.colors(att);
+                let (att_total, att_counts) = att_move_counts(board, att);
+
+                let mut moves: Vec<Move> = Vec::new();
+                board.generate_moves(|mv_list| { for mv in mv_list { moves.push(mv); } false });
+
+                if tracked {
+                    self.publish_progress(ply, 0, moves.len() as u64);
+                }
+
+                // One check_masks call per node: covers all check candidates with
+                // four bitboard operations on att_king instead of 2-4 ray lookups
+                // per move.  The mask is a superset so some quiet moves score as
+                // check candidates — wrong order for those, not wrong answer.
+                let masks = check_masks(board);
+
+                moves.sort_unstable_by_key(|&mv| {
+                    let is_cap = att_bb.has(mv.to);
+                    // Two bitboard membership tests replace the per-move ray lookups.
+                    if masks.sources.has(mv.from) || masks.dests.has(mv.to) {
+                        // Check candidate: v = how many squares att king can physically
+                        // move to; v2 = piece-type constant reflecting response width.
+                        let att_after = if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
+                        let v = (get_king_moves(att_king) & !att_after).len().max(1) as i32;
+                        let piece = mv.promotion
+                            .or_else(|| board.piece_on(mv.from))
+                            .unwrap_or(Piece::Pawn);
+                        let base_v2: i32 = match piece {
+                            Piece::Queen => 3,
+                            Piece::Rook  => 5,
+                            _            => 7,
+                        };
+                        let v2 = if is_cap {
+                            let cap_mat: i32 = match board.piece_on(mv.to) {
+                                Some(Piece::Queen)  => 9,
+                                Some(Piece::Rook)   => 5,
+                                Some(Piece::Bishop) | Some(Piece::Knight) => 3,
+                                Some(Piece::Pawn)   => 1,
+                                _ => 0,
+                            };
+                            (base_v2 - cap_mat / 3).max(1)
+                        } else {
+                            base_v2
+                        };
+                        return v * v2;
+                    }
+                    // Non-check candidate: subtract captured piece's mobility.
+                    let v = (att_total as i32
+                        - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
+                    .max(1);
+                    let v2 = (v * 7 / 8).max(1);
+                    v * v2
                 });
-                self.publish_progress(ply, 0, total as u64);
-            }
-            let mut done = 0u64;
-            board.generate_moves(|mut moves| {
-                moves.to &= enemy;
-                for mv in moves {
+
+                let mut done = 0u64;
+                for mv in &moves {
                     if tracked {
                         done += 1;
                         self.published_done[ply].store(done, Ordering::Relaxed);
@@ -722,24 +797,24 @@ impl Position {
                         }
                     }
                     let mut child = board.clone();
-                    child.play_unchecked(mv);
+                    child.play_unchecked(*mv);
                     match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                        Some(d) => {
-                            if d > max_d {
-                                max_d = d;
-                            }
-                        }
-                        None => {
-                            all_win = false;
-                            break;
-                        }
+                        Some(d) => { if d > max_d { max_d = d; } }
+                        None => { all_win = false; break; }
                     }
                 }
-                !all_win
-            });
-            if all_win {
+            } else {
+                if tracked {
+                    let mut total = 0usize;
+                    board.generate_moves(|moves| {
+                        total += moves.len();
+                        false
+                    });
+                    self.publish_progress(ply, 0, total as u64);
+                }
+                let mut done = 0u64;
                 board.generate_moves(|mut moves| {
-                    moves.to &= !enemy;
+                    moves.to &= enemy;
                     for mv in moves {
                         if tracked {
                             done += 1;
@@ -764,6 +839,34 @@ impl Position {
                     }
                     !all_win
                 });
+                if all_win {
+                    board.generate_moves(|mut moves| {
+                        moves.to &= !enemy;
+                        for mv in moves {
+                            if tracked {
+                                done += 1;
+                                self.published_done[ply].store(done, Ordering::Relaxed);
+                                for deeper in (ply + 1)..PROGRESS_PLIES {
+                                    self.published_total[deeper].store(0, Ordering::Relaxed);
+                                }
+                            }
+                            let mut child = board.clone();
+                            child.play_unchecked(mv);
+                            match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
+                                Some(d) => {
+                                    if d > max_d {
+                                        max_d = d;
+                                    }
+                                }
+                                None => {
+                                    all_win = false;
+                                    break;
+                                }
+                            }
+                        }
+                        !all_win
+                    });
+                }
             }
             if all_win {
                 Some(max_d + 1)
@@ -1232,6 +1335,61 @@ fn read_vm_hwm_kb() -> Option<usize> {
         }
     }
     None
+}
+
+/// Counts pseudo-legal move destinations for each attacker piece.
+///
+/// Returns `(total, per_square)` where `per_square[sq as usize]` is the
+/// count for the piece at `sq`. Pieces at empty squares return 0. The count
+/// is used by the weighted defender sort to order captures by the mobility
+/// of the piece being removed: capturing a high-mobility piece eliminates
+/// more of the attacker's future options than capturing a low-mobility one.
+///
+/// Pins and king safety are ignored; pseudo-legal counts are good enough for
+/// ordering and avoid the full legal-move-generation overhead.
+fn att_move_counts(board: &Board, att: Color) -> (u32, [u16; 64]) {
+    let occ = board.occupied();
+    let not_att = !board.colors(att);
+    let def = !att;
+    let mut counts = [0u16; 64];
+    let mut total = 0u32;
+    for sq in board.colors(att) {
+        let n = match board.piece_on(sq) {
+            Some(Piece::Knight) => (get_knight_moves(sq) & not_att).len(),
+            Some(Piece::Bishop) => (get_bishop_moves(sq, occ) & not_att).len(),
+            Some(Piece::Rook) => (get_rook_moves(sq, occ) & not_att).len(),
+            Some(Piece::Queen) => {
+                ((get_rook_moves(sq, occ) | get_bishop_moves(sq, occ)) & not_att).len()
+            }
+            Some(Piece::King) => (get_king_moves(sq) & not_att).len(),
+            Some(Piece::Pawn) => {
+                let caps = (get_pawn_attacks(sq, att) & board.colors(def)).len();
+                // Forward step(s): one or two squares depending on start rank.
+                let r = sq.rank() as usize;
+                let f = sq.file();
+                let (fwd_r, start_r) = if att == Color::White {
+                    (r.checked_add(1), 1usize)
+                } else {
+                    (r.checked_sub(1), 6usize)
+                };
+                let fwd_steps = fwd_r.map_or(0u32, |fr| {
+                    if fr >= 8 { return 0; }
+                    let fwd_sq = Square::new(f, Rank::index(fr));
+                    if occ.has(fwd_sq) { return 0; }
+                    let double = r == start_r && {
+                        let dfr = if att == Color::White { fr + 1 } else { fr - 1 };
+                        dfr < 8 && !occ.has(Square::new(f, Rank::index(dfr)))
+                    };
+                    1 + double as u32
+                });
+                caps + fwd_steps
+            }
+            None => 0,
+        };
+        counts[sq as usize] = n as u16;
+        total += n;
+    }
+    (total, counts)
 }
 
 /// A reusable search memo for a single worker thread.

@@ -219,8 +219,9 @@ fn run_case(case: &Case) -> Outcome {
     let started = Instant::now();
     let distance = p.mate_distance();
     let elapsed = started.elapsed();
+    let stats = p.stats();
     Outcome {
-        nodes: p.stats().nodes,
+        nodes: stats.nodes,
         elapsed,
         truncated: p.was_truncated(),
         distance,
@@ -324,5 +325,102 @@ fn measure_dense_deep() {
             "        nodes: {:>14},  distance: {:?} plies,  truncated: {}",
             o.nodes, o.distance, o.truncated
         );
+    }
+}
+
+/// One weighted-sort measurement for a single (fen, plies, budget_secs) triple.
+fn run_weighted(fen: &str, plies: usize, budget_secs: f64) -> Outcome {
+    let fen = normalise(fen).expect("valid FEN");
+    let p = Position::new(fen, plies)
+        .with_memo_mb(MEMO_MB)
+        .with_time_budget(std::time::Duration::from_secs_f64(budget_secs))
+        .with_weighted_defender_sort();
+    let started = Instant::now();
+    let distance = p.mate_distance();
+    let elapsed = started.elapsed();
+    let stats = p.stats();
+    Outcome { nodes: stats.nodes, elapsed, truncated: p.was_truncated(), distance }
+}
+
+/// Measures every case with the weighted defender sort enabled, 3 reps.
+///
+/// Run with `cargo test --release --test dense_deep -- --ignored --nocapture
+/// measure_weighted_defender`. Reports node counts and wall time for each case
+/// vs the committed (unweighted) baseline, then proposes new baseline numbers.
+/// Re-baseline all suites before the weighted sort can be committed.
+#[test]
+#[ignore]
+fn measure_weighted_defender() {
+    // Extra cases from benchmark.rs — not in CASES since they have their own suite.
+    struct Extra { name: &'static str, fen: &'static str, mate_moves: usize,
+                   pieces: usize, baseline_nodes: u64, budget_secs: f64 }
+    let extras: &[Extra] = &[
+        Extra { name: "tactical-11", fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w - - 0 1",
+                mate_moves: 6, pieces: 20, baseline_nodes: 12_312_332, budget_secs: 60.0 },
+        Extra { name: "dense-13",    fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
+                mate_moves: 7, pieces: 20, baseline_nodes: 37_036_734, budget_secs: 60.0 },
+    ];
+
+    const REPS: usize = 3;
+    println!("{:14} {:>3} {:>3}  {:>12}  {:>12}  {:>7}  {:>7}",
+             "case", "#", "pcs", "base nodes", "wtd nodes", "nodes", "wall");
+
+    for case in CASES {
+        let base = run_case(case);
+        let mut wtd_nodes = Vec::new();
+        let mut wtd_wall = Vec::new();
+        let mut wtd_dist = None;
+        for _ in 0..REPS {
+            let w = run_weighted(case.fen, case.plies(), case.budget_secs);
+            if w.truncated { println!("  *** TRUNCATED {}", case.name); break; }
+            wtd_nodes.push(w.nodes);
+            wtd_wall.push(w.elapsed.as_secs_f64());
+            wtd_dist = w.distance;
+        }
+        if wtd_nodes.is_empty() { continue; }
+        let nodes = wtd_nodes[0]; // deterministic
+        let wall_min = wtd_wall.iter().cloned().fold(f64::INFINITY, f64::min);
+        let nr = nodes as f64 / base.nodes as f64;
+        let wr = wall_min / base.elapsed.as_secs_f64();
+        println!("{:14} {:>3} {:>3}  {:>12}  {:>12}  {:>6.3}x  {:>6.3}x",
+                 case.name, case.mate_moves, case.pieces,
+                 base.nodes, nodes, nr, wr);
+        assert_eq!(
+            wtd_dist, base.distance,
+            "{}: weighted distance {:?} != base {:?}",
+            case.name, wtd_dist, base.distance
+        );
+    }
+
+    for e in extras {
+        let fen_str = normalise(e.fen).expect("valid FEN");
+        let base_w = {
+            let p = Position::new(fen_str.clone(), 2 * e.mate_moves - 1)
+                .with_memo_mb(MEMO_MB)
+                .with_time_budget(std::time::Duration::from_secs_f64(e.budget_secs));
+            let s = Instant::now(); let d = p.mate_distance(); let el = s.elapsed();
+            Outcome { nodes: p.stats().nodes, elapsed: el, truncated: p.was_truncated(), distance: d }
+        };
+        let mut wtd_nodes = Vec::new();
+        let mut wtd_wall = Vec::new();
+        let mut wtd_dist = None;
+        for _ in 0..REPS {
+            let w = run_weighted(e.fen, 2 * e.mate_moves - 1, e.budget_secs);
+            if w.truncated { println!("  *** TRUNCATED {}", e.name); break; }
+            wtd_nodes.push(w.nodes);
+            wtd_wall.push(w.elapsed.as_secs_f64());
+            wtd_dist = w.distance;
+        }
+        if wtd_nodes.is_empty() { continue; }
+        let nodes = wtd_nodes[0];
+        let wall_min = wtd_wall.iter().cloned().fold(f64::INFINITY, f64::min);
+        let nr = nodes as f64 / base_w.nodes as f64;
+        let wr = wall_min / base_w.elapsed.as_secs_f64();
+        println!("{:14} {:>3} {:>3}  {:>12}  {:>12}  {:>6.3}x  {:>6.3}x",
+                 e.name, e.mate_moves, e.pieces,
+                 base_w.nodes, nodes, nr, wr);
+        if wtd_dist != base_w.distance {
+            println!("  *** DISTANCE MISMATCH: base={:?} weighted={:?}", base_w.distance, wtd_dist);
+        }
     }
 }
