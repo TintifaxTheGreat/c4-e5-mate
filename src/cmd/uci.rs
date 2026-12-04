@@ -49,11 +49,12 @@ struct GoLimits {
 
 /// Parses the arguments of a `go` command.
 ///
-/// `mate N` sets the horizon to `2N - 1`. `depth N` rounds an even `N` down to
-/// the nearest odd value, minimum 1, and emits an `info string` about the
-/// rounding; odd values pass through untouched. `movetime` and `infinite` are
-/// recognised. `wtime`, `btime`, `winc`, `binc`, `movestogo`, `nodes`,
-/// `searchmoves` and `ponder` are consumed and ignored.
+/// `mate N` sets the horizon to `2N - 1`; `mate 0` and values whose doubled form
+/// is unrepresentable are rejected. `depth N` rounds an even `N` down to the
+/// nearest odd value, minimum 1, and emits an `info string` about the rounding;
+/// odd values pass through untouched. `movetime` and `infinite` are recognised.
+/// `wtime`, `btime`, `winc`, `binc`, `movestogo`, `nodes`, `searchmoves` and
+/// `ponder` are consumed and ignored.
 fn parse_go(mut args: SplitWhitespace) -> GoLimits {
     let mut mate_ply: Option<usize> = None;
     let mut depth_ply: Option<usize> = None;
@@ -64,8 +65,11 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
         match cmd {
             "mate" => {
                 let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
-                if let Some(n) = n {
-                    mate_ply = Some(2 * n - 1);
+                if let Some(ply) = n
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|x| x.checked_sub(1))
+                {
+                    mate_ply = Some(ply);
                 } else {
                     error!("Invalid mate value");
                 }
@@ -73,7 +77,11 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
             "depth" => {
                 let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
                 if let Some(n) = n {
-                    let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
+                    let odd = if n % 2 == 0 {
+                        n.saturating_sub(1).max(1)
+                    } else {
+                        n
+                    };
                     if odd != n {
                         write_uci_line(&format!(
                             "info string depth {n} rounded down to {odd}; the search ends on the mating side's move"
@@ -93,8 +101,8 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
             "infinite" => {
                 infinite = true;
             }
-            "wtime" | "btime" | "winc" | "binc" | "movestogo" | "nodes"
-            | "searchmoves" | "ponder" => {
+            "wtime" | "btime" | "winc" | "binc" | "movestogo" | "nodes" | "searchmoves"
+            | "ponder" => {
                 args.next();
             }
             _ => break,
@@ -185,10 +193,20 @@ impl Uci {
     }
 
     /// Main execution loop.
+    ///
+    /// EOF means the GUI is gone, and a busy loop on a stream that can never
+    /// produce another line is the worst possible response. A read error is
+    /// treated the same way: stop any running search and return.
     pub fn execute(&mut self) {
         loop {
             let mut input = String::new();
-            stdin().read_line(&mut input).unwrap();
+            match stdin().read_line(&mut input) {
+                Ok(0) | Err(_) => {
+                    self.stop();
+                    return;
+                }
+                Ok(_) => {}
+            }
             let mut input_bak = input.clone();
             input_bak.pop();
             let input_bak_str = input_bak.as_str();
@@ -358,15 +376,19 @@ impl Uci {
             };
 
             let result = if multipv > 1 {
-                position.best_moves_with_progress(on_progress).map(|(distance, root_moves)| {
-                    let lines: Vec<Vec<Move>> = root_moves
-                        .iter()
-                        .filter_map(|&mv| position.principal_variation_from(mv))
-                        .collect();
-                    (distance, lines)
-                })
+                position
+                    .best_moves_with_progress(on_progress)
+                    .map(|(distance, root_moves)| {
+                        let lines: Vec<Vec<Move>> = root_moves
+                            .iter()
+                            .filter_map(|&mv| position.principal_variation_from(mv))
+                            .collect();
+                        (distance, lines)
+                    })
             } else {
-                position.principal_variation_with_progress(on_progress).map(|pv| (pv.len(), vec![pv]))
+                position
+                    .principal_variation_with_progress(on_progress)
+                    .map(|pv| (pv.len(), vec![pv]))
             };
 
             let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -393,7 +415,7 @@ impl Uci {
                         })
                         .collect();
                     rendered.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (i, (moves_str, pv)) in rendered.iter().enumerate() {
+                    for (i, (moves_str, _)) in rendered.iter().enumerate() {
                         if multipv > 1 {
                             write_uci_line(&format!(
                                 "info depth {distance} multipv {} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}",
@@ -404,7 +426,6 @@ impl Uci {
                                 "info depth {distance} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}"
                             ));
                         }
-                        let _ = pv;
                     }
                     if let Some((_, first_pv)) = rendered.first() {
                         let first_uci = format!("{}", util::display_uci_move(&board, first_pv[0]));
@@ -441,7 +462,7 @@ impl Uci {
 
     /// Sends name and author.
     fn send_id(&self) {
-        self.send_string("id name C4-E5 Mate");
+        self.send_string(&format!("id name C4-E5 Mate {}", env!("CARGO_PKG_VERSION")));
         self.send_string("id author Eugen Lindorfer");
     }
 
@@ -484,43 +505,47 @@ impl Uci {
         };
 
         if name.eq_ignore_ascii_case("Hash") {
-            match value.as_deref().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) => {
-                    let clamped = n.clamp(HASH_MIN_MB, HASH_MAX_MB);
-                    if clamped != n {
-                        self.send_string(&format!("info string Hash clamped to {clamped}"));
-                    }
-                    self.hash_mb = Some(clamped);
-                }
-                None => self.send_string(&format!(
-                    "info string Hash needs an integer between {HASH_MIN_MB} and {HASH_MAX_MB}"
-                )),
+            if let Some(mb) =
+                self.clamped_option("Hash", value.as_deref(), HASH_MIN_MB, HASH_MAX_MB)
+            {
+                self.hash_mb = Some(mb);
             }
         } else if name.eq_ignore_ascii_case("MultiPV") {
-            match value.as_deref().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) => {
-                    let clamped = n.clamp(1, MULTIPV_MAX);
-                    if clamped != n {
-                        self.send_string(&format!("info string MultiPV clamped to {clamped}"));
-                    }
-                    self.multipv = clamped;
-                }
-                None => self.send_string(&format!(
-                    "info string MultiPV needs an integer between 1 and {MULTIPV_MAX}"
-                )),
+            if let Some(n) = self.clamped_option("MultiPV", value.as_deref(), 1, MULTIPV_MAX) {
+                self.multipv = n;
             }
         } else if name.eq_ignore_ascii_case("Threads") {
-            match value.as_deref().and_then(|v| v.parse::<usize>().ok()) {
-                Some(n) => {
-                    let clamped = n.clamp(1, THREADS_MAX);
-                    if clamped != n {
-                        self.send_string(&format!("info string Threads clamped to {clamped}"));
-                    }
-                    self.threads = clamped;
+            if let Some(n) = self.clamped_option("Threads", value.as_deref(), 1, THREADS_MAX) {
+                self.threads = n;
+            }
+        }
+    }
+
+    /// Parses, clamps and reports a numeric `setoption` value.
+    ///
+    /// Returns `Some(clamped)` and emits an `info string` when the parsed value
+    /// was out of range. A missing or unparseable value emits the range message
+    /// and returns `None`, leaving the caller's field unchanged.
+    fn clamped_option(
+        &self,
+        label: &str,
+        value: Option<&str>,
+        min: usize,
+        max: usize,
+    ) -> Option<usize> {
+        match value.and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => {
+                let clamped = n.clamp(min, max);
+                if clamped != n {
+                    self.send_string(&format!("info string {label} clamped to {clamped}"));
                 }
-                None => self.send_string(&format!(
-                    "info string Threads needs an integer between 1 and {THREADS_MAX}"
-                )),
+                Some(clamped)
+            }
+            None => {
+                self.send_string(&format!(
+                    "info string {label} needs an integer between {min} and {max}"
+                ));
+                None
             }
         }
     }
@@ -581,6 +606,18 @@ mod tests {
     }
 
     #[test]
+    fn go_mate_0_is_rejected() {
+        let limits = parse_go_cmd("go mate 0");
+        assert_eq!(limits.mate_ply, None);
+    }
+
+    #[test]
+    fn go_mate_usize_max_is_rejected() {
+        let limits = parse_go_cmd("go mate 18446744073709551615");
+        assert_eq!(limits.mate_ply, None);
+    }
+
+    #[test]
     fn go_depth_7_maps_to_max_ply_7() {
         let limits = parse_go_cmd("go depth 7");
         assert_eq!(limits.mate_ply, None);
@@ -592,7 +629,10 @@ mod tests {
         let limits = parse_go_cmd("go mate 4 depth 9");
         assert_eq!(limits.mate_ply, Some(7));
         assert_eq!(limits.depth_ply, Some(9));
-        let resolved = limits.mate_ply.or(limits.depth_ply).unwrap_or(DEFAULT_MAX_PLY);
+        let resolved = limits
+            .mate_ply
+            .or(limits.depth_ply)
+            .unwrap_or(DEFAULT_MAX_PLY);
         assert_eq!(resolved, 7);
     }
 
@@ -601,7 +641,10 @@ mod tests {
         let limits = parse_go_cmd("go");
         assert_eq!(limits.mate_ply, None);
         assert_eq!(limits.depth_ply, None);
-        let resolved = limits.mate_ply.or(limits.depth_ply).unwrap_or(DEFAULT_MAX_PLY);
+        let resolved = limits
+            .mate_ply
+            .or(limits.depth_ply)
+            .unwrap_or(DEFAULT_MAX_PLY);
         assert_eq!(resolved, DEFAULT_MAX_PLY);
     }
 

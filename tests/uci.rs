@@ -58,7 +58,9 @@ impl Session {
         self.stdin
             .write_all(cmd.as_bytes())
             .expect("failed to write to engine stdin");
-        self.stdin.write_all(b"\n").expect("failed to write newline");
+        self.stdin
+            .write_all(b"\n")
+            .expect("failed to write newline");
         self.stdin.flush().expect("failed to flush engine stdin");
     }
 
@@ -257,19 +259,14 @@ fn multipv_reports_every_optimal_move_and_no_more() {
     let lines = s.read_until("bestmove", SEARCH_TIMEOUT);
     s.quit();
 
-    let multipv_lines: Vec<&String> = lines
-        .iter()
-        .filter(|l| l.contains("multipv"))
-        .collect();
+    let multipv_lines: Vec<&String> = lines.iter().filter(|l| l.contains("multipv")).collect();
     assert_eq!(
         multipv_lines.len(),
         2,
         "expected exactly two multipv lines; got {lines:?}"
     );
     assert!(
-        multipv_lines
-            .iter()
-            .all(|l| l.contains("score mate 4")),
+        multipv_lines.iter().all(|l| l.contains("score mate 4")),
         "both multipv lines must carry `score mate 4`; got {lines:?}"
     );
     let pvs: Vec<String> = multipv_lines
@@ -284,10 +281,7 @@ fn multipv_reports_every_optimal_move_and_no_more() {
         pvs[0], pvs[1],
         "the two principal variations must differ; got {pvs:?}"
     );
-    let bestmove_count = lines
-        .iter()
-        .filter(|l| l.starts_with("bestmove"))
-        .count();
+    let bestmove_count = lines.iter().filter(|l| l.starts_with("bestmove")).count();
     assert_eq!(
         bestmove_count, 1,
         "expected exactly one bestmove line; got {lines:?}"
@@ -304,14 +298,8 @@ fn stop_during_infinite_returns_one_bestmove() {
     let rest = s.read_until("bestmove", SEARCH_TIMEOUT);
     s.quit();
 
-    let all: Vec<String> = searching
-        .into_iter()
-        .chain(rest)
-        .collect();
-    let bestmove_count = all
-        .iter()
-        .filter(|l| l.starts_with("bestmove"))
-        .count();
+    let all: Vec<String> = searching.into_iter().chain(rest).collect();
+    let bestmove_count = all.iter().filter(|l| l.starts_with("bestmove")).count();
     assert_eq!(
         bestmove_count, 1,
         "expected exactly one bestmove line; got {all:?}"
@@ -334,6 +322,28 @@ fn isready_answers_during_a_search() {
         ready.iter().any(|l| l == "readyok"),
         "expected readyok during the search; got {ready:?}"
     );
+}
+
+/// Pins that closing stdin makes the engine exit instead of spinning on EOF.
+#[test]
+fn closed_stdin_exits_instead_of_spinning() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_c4-e5-mate"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(_status) = child.try_wait().expect("try_wait") {
+            return;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("engine did not exit after stdin closed; it is spinning");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]

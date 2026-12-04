@@ -127,12 +127,7 @@ impl Painter {
                 let levels: Vec<(u64, u64)> = guard
                     .levels
                     .iter()
-                    .map(|(d, t)| {
-                        (
-                            d.load(Ordering::Relaxed),
-                            t.load(Ordering::Relaxed),
-                        )
-                    })
+                    .map(|(d, t)| (d.load(Ordering::Relaxed), t.load(Ordering::Relaxed)))
                     .collect();
                 let fraction = weighted_fraction(
                     &guard.completed,
@@ -489,7 +484,11 @@ fn format_line(
         (Some(p), Some(depth)) => {
             let mut line = format!(
                 "{}  {}  depth {}/{}  elapsed {}",
-                label, bar, depth, max_ply, format_duration(p.elapsed)
+                label,
+                bar,
+                depth,
+                max_ply,
+                format_duration(p.elapsed)
             );
             if nodes > 0 {
                 line.push_str(&format!("  {} nodes", format_count(nodes)));
@@ -504,10 +503,7 @@ fn format_line(
             line
         }
         (None, Some(depth)) => {
-            let mut line = format!(
-                "{}  {}  depth {}/{}",
-                label, bar, depth, max_ply
-            );
+            let mut line = format!("{}  {}  depth {}/{}", label, bar, depth, max_ply);
             if nodes > 0 {
                 line.push_str(&format!("  {} nodes", format_count(nodes)));
             }
@@ -697,10 +693,7 @@ mod tests {
             line.contains("61.9M nodes"),
             "must show the node count: {line}"
         );
-        assert!(
-            line.contains("/s"),
-            "must show the rate: {line}"
-        );
+        assert!(line.contains("/s"), "must show the rate: {line}");
     }
 
     #[test]
@@ -790,10 +783,7 @@ mod tests {
 
     #[test]
     fn growth_factor_is_floored_and_capped() {
-        let flat = vec![
-            (1, Duration::from_secs(1)),
-            (3, Duration::from_secs(1)),
-        ];
+        let flat = vec![(1, Duration::from_secs(1)), (3, Duration::from_secs(1))];
         assert_eq!(recent_growth_factor(&flat), MIN_GROWTH_FACTOR);
         let explosive = vec![
             (1, Duration::from_millis(1)),
@@ -809,10 +799,7 @@ mod tests {
     /// load-bearing and must not be reset.
     #[test]
     fn the_raw_fraction_can_fall_at_a_depth_boundary() {
-        let before = vec![
-            (1, Duration::from_millis(1)),
-            (3, Duration::from_millis(2)),
-        ];
+        let before = vec![(1, Duration::from_millis(1)), (3, Duration::from_millis(2))];
         let during = weighted_fraction(&before, 7, Some(5), &[(9, 10)]).expect("fraction");
         let mut after = before.clone();
         after.push((5, Duration::from_millis(900)));

@@ -123,12 +123,7 @@ impl Slot {
             Some(v) => (1u64, (v as usize).min(127) as u64),
             None => (0u64, (entry.failed_depth as usize).min(127) as u64),
         };
-        Slot(
-            (tag << KEY_SHIFT)
-                | (horizon << HORIZON_SHIFT)
-                | (kind << KIND_SHIFT)
-                | value,
-        )
+        Slot((tag << KEY_SHIFT) | (horizon << HORIZON_SHIFT) | (kind << KIND_SHIFT) | value)
     }
 
     fn horizon(self) -> u64 {
@@ -373,8 +368,7 @@ impl FixedTable {
             let idx = base + i;
             let slot = Slot(self.slots[idx].load(Ordering::Relaxed));
             if slot.horizon() != 0 && slot.matches_key(key) {
-                self.slots[idx]
-                    .store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
+                self.slots[idx].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
                 return;
             }
         }
@@ -383,8 +377,7 @@ impl FixedTable {
             let idx = base + i;
             let slot = Slot(self.slots[idx].load(Ordering::Relaxed));
             if slot.horizon() == 0 {
-                self.slots[idx]
-                    .store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
+                self.slots[idx].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
                 self.len.fetch_add(1, Ordering::Relaxed);
                 return;
             }

@@ -175,9 +175,7 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
             }
             "--profile-root" => {
                 if epd_file.is_some() {
-                    return Err(
-                        "--profile-root belongs to --fen mode, not --epd mode".to_string(),
-                    );
+                    return Err("--profile-root belongs to --fen mode, not --epd mode".to_string());
                 }
                 profile_root = true;
             }

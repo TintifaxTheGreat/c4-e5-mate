@@ -165,14 +165,19 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
                 break;
             }
         }
-        work.push(WorkItem { entry, n: mate_in as usize });
+        work.push(WorkItem {
+            entry,
+            n: mate_in as usize,
+        });
     }
 
     let started = time::Instant::now();
 
     let results: Vec<EntryResult> = if opts.threads <= 1 {
         let cache = make_cache(opts, 1);
-        work.iter().map(|item| process_entry(item, opts, &cache)).collect()
+        work.iter()
+            .map(|item| process_entry(item, opts, &cache))
+            .collect()
     } else {
         use rayon::prelude::*;
         let pool = rayon::ThreadPoolBuilder::new()
@@ -200,10 +205,18 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
         for line in &result.lines {
             println!("{}", line);
         }
-        if result.solved       { solved += 1; }
-        if result.failed       { failed += 1; }
-        if result.truncated    { truncated += 1; }
-        if result.pv_unresolved { pv_unresolved += 1; }
+        if result.solved {
+            solved += 1;
+        }
+        if result.failed {
+            failed += 1;
+        }
+        if result.truncated {
+            truncated += 1;
+        }
+        if result.pv_unresolved {
+            pv_unresolved += 1;
+        }
         total_nodes += result.nodes;
     }
 

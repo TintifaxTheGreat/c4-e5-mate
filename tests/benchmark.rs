@@ -147,7 +147,10 @@ fn assert_nodes(case: &Case, nodes: u64, elapsed: std::time::Duration, truncated
 
 #[test]
 fn benchmark_fast() {
-    println!("{:12} {:>12}  {:>8}  {:>8}  note", "case", "nodes", "delta", "wall");
+    println!(
+        "{:12} {:>12}  {:>8}  {:>8}  note",
+        "case", "nodes", "delta", "wall"
+    );
     for case in FAST {
         let (nodes, elapsed, truncated) = run_case(case);
         assert_nodes(case, nodes, elapsed, truncated);
@@ -180,7 +183,10 @@ fn fast_cases_are_far_inside_their_budgets() {
 #[test]
 #[ignore]
 fn benchmark_slow() {
-    println!("{:12} {:>12}  {:>8}  {:>8}  note", "case", "nodes", "delta", "wall");
+    println!(
+        "{:12} {:>12}  {:>8}  {:>8}  note",
+        "case", "nodes", "delta", "wall"
+    );
     for case in SLOW {
         let (nodes, elapsed, truncated) = run_case(case);
         assert_nodes(case, nodes, elapsed, truncated);

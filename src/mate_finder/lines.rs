@@ -101,14 +101,7 @@ impl Position {
             return;
         };
         let mut path = Vec::new();
-        self.collect_solutions(
-            &self.board,
-            &mut path,
-            &mut f,
-            true,
-            target_depth,
-            &cache,
-        );
+        self.collect_solutions(&self.board, &mut path, &mut f, true, target_depth, &cache);
     }
 
     /// Find every forced-mate line available to the side to move within

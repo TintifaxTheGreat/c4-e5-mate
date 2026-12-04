@@ -4,7 +4,7 @@ use super::checks::validate_check_gen;
 use super::constants::*;
 use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{
-    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves,
+    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, BitBoard,
     Board, Color, GameStatus, Move, Piece, Rank, Square,
 };
 use std::cell::Cell;
@@ -292,7 +292,9 @@ impl Position {
             inserts: self.inserts.get(),
             peak_entries: self.peak_entries.get(),
             horizon_inserts,
-            table_mb: self.memo_mb.unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
+            table_mb: self
+                .memo_mb
+                .unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
             peak_rss_mb: peak_rss_mb(),
         }
     }
@@ -338,15 +340,21 @@ impl Position {
     pub(crate) fn absorb_stats(&self, other: &Position) {
         self.nodes.set(self.nodes.get() + other.nodes.get());
         self.probes.set(self.probes.get() + other.probes.get());
-        self.exact_hits.set(self.exact_hits.get() + other.exact_hits.get());
-        self.failed_hits.set(self.failed_hits.get() + other.failed_hits.get());
+        self.exact_hits
+            .set(self.exact_hits.get() + other.exact_hits.get());
+        self.failed_hits
+            .set(self.failed_hits.get() + other.failed_hits.get());
         self.misses.set(self.misses.get() + other.misses.get());
         self.inserts.set(self.inserts.get() + other.inserts.get());
         let op = other.peak_entries.get();
         if op > self.peak_entries.get() {
             self.peak_entries.set(op);
         }
-        for (mine, theirs) in self.horizon_inserts.iter().zip(other.horizon_inserts.iter()) {
+        for (mine, theirs) in self
+            .horizon_inserts
+            .iter()
+            .zip(other.horizon_inserts.iter())
+        {
             mine.set(mine.get() + theirs.get());
         }
         if other.aborted.get() {
@@ -637,8 +645,9 @@ impl Position {
                         })
                         .collect();
                     use rayon::prelude::*;
-                    let results: Vec<(Option<usize>, Self)> =
-                        tail_work.into_par_iter().map(|(mv, child_opt, worker)| {
+                    let results: Vec<(Option<usize>, Self)> = tail_work
+                        .into_par_iter()
+                        .map(|(mv, child_opt, worker)| {
                             if tracked {
                                 worker.published_done[ply].fetch_add(1, Ordering::Relaxed);
                                 for deeper in (ply + 1)..PROGRESS_PLIES {
@@ -745,24 +754,26 @@ impl Position {
             board.generate_moves(|mv_list| {
                 for mv in mv_list {
                     let is_cap = att_bb.has(mv.to);
-                    let score = if let Some(ck_piece) =
-                        gives_direct_check(mv, board, att_king, att)
+                    let score = if let Some(ck_piece) = gives_direct_check(mv, board, att_king, att)
                     {
-                        let att_after =
-                            if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
+                        let att_after = if is_cap {
+                            att_bb ^ mv.to.bitboard()
+                        } else {
+                            att_bb
+                        };
                         let att_king_escapes =
                             (get_king_moves(att_king) & !att_after).len().max(1) as i32;
                         let base_check_priority: i32 = match ck_piece {
                             Piece::Queen => 2,
-                            Piece::Rook  => 3,
-                            _            => 4,
+                            Piece::Rook => 3,
+                            _ => 4,
                         };
                         let check_priority = if is_cap {
                             let cap_mat: i32 = match board.piece_on(mv.to) {
-                                Some(Piece::Queen)  => 9,
-                                Some(Piece::Rook)   => 5,
+                                Some(Piece::Queen) => 9,
+                                Some(Piece::Rook) => 5,
                                 Some(Piece::Bishop) | Some(Piece::Knight) => 3,
-                                Some(Piece::Pawn)   => 1,
+                                Some(Piece::Pawn) => 1,
                                 _ => 0,
                             };
                             (base_check_priority - cap_mat / 3).max(1)
@@ -772,62 +783,26 @@ impl Position {
                         att_king_escapes * check_priority
                     } else {
                         let att_breadth = (att_total as i32
-                            - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
+                            - if is_cap {
+                                att_counts[mv.to as usize] as i32
+                            } else {
+                                0
+                            })
                         .max(1);
                         let breadth_priority = (att_breadth * 7 / 8).max(1);
-                        let delayed_check_setup = match board.piece_on(mv.from) {
-                            Some(Piece::Knight) => {
-                                !(get_knight_moves(mv.to) & check_from_knight).is_empty()
-                            }
-                            Some(Piece::Bishop) => {
-                                !(get_bishop_moves(mv.to, occ) & check_from_bishop).is_empty()
-                            }
-                            Some(Piece::Rook) => {
-                                !(get_rook_moves(mv.to, occ) & check_from_rook).is_empty()
-                            }
-                            Some(Piece::Queen) => {
-                                !((get_bishop_moves(mv.to, occ) | get_rook_moves(mv.to, occ))
-                                    & check_from_queen)
-                                    .is_empty()
-                            }
-                            Some(Piece::Pawn) if mv.promotion.is_none() => {
-                                let def = board.side_to_move();
-                                let r = mv.to.rank() as usize;
-                                let f = mv.to.file();
-                                let (fwd_r, start_r, last_r) = if def == Color::White {
-                                    (r.checked_add(1), 1usize, 7usize)
-                                } else {
-                                    (r.checked_sub(1), 6usize, 0usize)
-                                };
-                                let mut found = false;
-                                if let Some(fr) = fwd_r {
-                                    if fr < 8 && fr != last_r {
-                                        let single = Square::new(f, Rank::index(fr));
-                                        if !occ.has(single) {
-                                            found = check_from_pawn.has(single);
-                                            if r == start_r {
-                                                let dfr = if def == Color::White {
-                                                    fr + 1
-                                                } else {
-                                                    fr.wrapping_sub(1)
-                                                };
-                                                if dfr < 8 {
-                                                    let double =
-                                                        Square::new(f, Rank::index(dfr));
-                                                    found = found
-                                                        || (!occ.has(double)
-                                                            && check_from_pawn.has(double));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                found
-                            }
-                            _ => false,
-                        };
                         let score = att_breadth * breadth_priority;
-                        if !self.forced && delayed_check_setup {
+                        if !self.forced
+                            && sets_up_check(
+                                mv,
+                                board,
+                                occ,
+                                check_from_knight,
+                                check_from_bishop,
+                                check_from_rook,
+                                check_from_queen,
+                                check_from_pawn,
+                            )
+                        {
                             (score / DELAY_DISCOUNT).max(1)
                         } else {
                             score
@@ -856,8 +831,15 @@ impl Position {
                 let mut child = board.clone();
                 child.play_unchecked(*mv);
                 match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                    Some(d) => { if d > max_d { max_d = d; } }
-                    None => { all_win = false; break; }
+                    Some(d) => {
+                        if d > max_d {
+                            max_d = d;
+                        }
+                    }
+                    None => {
+                        all_win = false;
+                        break;
+                    }
                 }
             }
             if all_win {
@@ -1099,7 +1081,9 @@ impl Position {
                 let masks = check_masks(&board);
                 board.generate_moves_for(masks.sources, |moves| {
                     for mv in moves {
-                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, cache) else {
+                        let Some((mv, child, value)) =
+                            self.pv_child(mv, &board, is_alpha, distance, cache)
+                        else {
                             continue;
                         };
                         chosen = Some((mv, child, value));
@@ -1111,7 +1095,9 @@ impl Position {
                     board.generate_moves_for(!masks.sources, |mut moves| {
                         moves.to &= masks.dests;
                         for mv in moves {
-                            let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, cache) else {
+                            let Some((mv, child, value)) =
+                                self.pv_child(mv, &board, is_alpha, distance, cache)
+                            else {
                                 continue;
                             };
                             chosen = Some((mv, child, value));
@@ -1123,7 +1109,9 @@ impl Position {
             } else {
                 board.generate_moves(|moves| {
                     for mv in moves {
-                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, cache) else {
+                        let Some((mv, child, value)) =
+                            self.pv_child(mv, &board, is_alpha, distance, cache)
+                        else {
                             continue;
                         };
                         if is_alpha {
@@ -1141,7 +1129,8 @@ impl Position {
                     false
                 });
             }
-            let (mv, child, value) = chosen.expect("a node with a distance always has a following child");
+            let (mv, child, value) =
+                chosen.expect("a node with a distance always has a following child");
             line.push(mv);
             board = child;
             distance = value;
@@ -1214,8 +1203,7 @@ impl Position {
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<(usize, Vec<Move>)> {
         let cache = Arc::new(self.memo_for());
-        let root_distance =
-            self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
+        let root_distance = self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
 
         let mut work: Vec<(Move, Self)> = Vec::new();
         if self.forced {
@@ -1271,12 +1259,7 @@ impl Position {
 
     /// Returns whether `mv` from the root achieves `root_distance - 1` at the
     /// defender node after playing it. Used to identify all optimal root moves.
-    fn evaluate_root_move(
-        &self,
-        mv: Move,
-        root_distance: usize,
-        cache: &FixedTable,
-    ) -> bool {
+    fn evaluate_root_move(&self, mv: Move, root_distance: usize, cache: &FixedTable) -> bool {
         let mut child = self.board.clone();
         child.play_unchecked(mv);
         if self.forced && child.checkers().is_empty() {
@@ -1334,15 +1317,76 @@ fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> 
     let checks = match piece {
         Piece::Knight => get_knight_moves(att_king).has(mv.to),
         Piece::Bishop => get_bishop_moves(att_king, occ_after).has(mv.to),
-        Piece::Rook   => get_rook_moves(att_king, occ_after).has(mv.to),
-        Piece::Queen  => {
-            (get_bishop_moves(att_king, occ_after) | get_rook_moves(att_king, occ_after))
-                .has(mv.to)
+        Piece::Rook => get_rook_moves(att_king, occ_after).has(mv.to),
+        Piece::Queen => {
+            (get_bishop_moves(att_king, occ_after) | get_rook_moves(att_king, occ_after)).has(mv.to)
         }
-        Piece::Pawn   => get_pawn_attacks(att_king, att).has(mv.to),
-        Piece::King   => false,
+        Piece::Pawn => get_pawn_attacks(att_king, att).has(mv.to),
+        Piece::King => false,
     };
-    if checks { Some(piece) } else { None }
+    if checks {
+        Some(piece)
+    } else {
+        None
+    }
+}
+
+/// Returns whether a non-checking defender move lands on a square from which
+/// that piece could check the attacking king on its next move.
+///
+/// This is an ordering heuristic only, so approximation is safe. The occupancy
+/// consulted is the pre-move occupancy.
+#[allow(clippy::too_many_arguments)]
+fn sets_up_check(
+    mv: Move,
+    board: &Board,
+    occ: BitBoard,
+    check_from_knight: BitBoard,
+    check_from_bishop: BitBoard,
+    check_from_rook: BitBoard,
+    check_from_queen: BitBoard,
+    check_from_pawn: BitBoard,
+) -> bool {
+    match board.piece_on(mv.from) {
+        Some(Piece::Knight) => !(get_knight_moves(mv.to) & check_from_knight).is_empty(),
+        Some(Piece::Bishop) => !(get_bishop_moves(mv.to, occ) & check_from_bishop).is_empty(),
+        Some(Piece::Rook) => !(get_rook_moves(mv.to, occ) & check_from_rook).is_empty(),
+        Some(Piece::Queen) => !((get_bishop_moves(mv.to, occ) | get_rook_moves(mv.to, occ))
+            & check_from_queen)
+            .is_empty(),
+        Some(Piece::Pawn) if mv.promotion.is_none() => {
+            let def = board.side_to_move();
+            let r = mv.to.rank() as usize;
+            let f = mv.to.file();
+            let (fwd_r, start_r, last_r) = if def == Color::White {
+                (r.checked_add(1), 1usize, 7usize)
+            } else {
+                (r.checked_sub(1), 6usize, 0usize)
+            };
+            let mut found = false;
+            if let Some(fr) = fwd_r {
+                if fr < 8 && fr != last_r {
+                    let single = Square::new(f, Rank::index(fr));
+                    if !occ.has(single) {
+                        found = check_from_pawn.has(single);
+                        if r == start_r {
+                            let dfr = if def == Color::White {
+                                fr + 1
+                            } else {
+                                fr.wrapping_sub(1)
+                            };
+                            if dfr < 8 {
+                                let double = Square::new(f, Rank::index(dfr));
+                                found = found || (!occ.has(double) && check_from_pawn.has(double));
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => false,
+    }
 }
 
 /// Returns `(total, per_square)` where `per_square[sq as usize]` is the
@@ -1378,9 +1422,13 @@ fn att_move_counts(board: &Board, att: Color) -> (u32, [u16; 64]) {
                     (r.checked_sub(1), 6usize)
                 };
                 let fwd_steps = fwd_r.map_or(0u32, |fr| {
-                    if fr >= 8 { return 0; }
+                    if fr >= 8 {
+                        return 0;
+                    }
                     let fwd_sq = Square::new(f, Rank::index(fr));
-                    if occ.has(fwd_sq) { return 0; }
+                    if occ.has(fwd_sq) {
+                        return 0;
+                    }
                     let double = r == start_r && {
                         let dfr = if att == Color::White { fr + 1 } else { fr - 1 };
                         dfr < 8 && !occ.has(Square::new(f, Rank::index(dfr)))
@@ -1633,7 +1681,11 @@ mod tests {
         for mv in &moves {
             let mut child = p.board.clone();
             child.play_unchecked(*mv);
-            assert!(!child.checkers().is_empty(), "root move {} is not a check", mv);
+            assert!(
+                !child.checkers().is_empty(),
+                "root move {} is not a check",
+                mv
+            );
         }
     }
 
@@ -1697,7 +1749,10 @@ mod tests {
         let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
         let p = Position::new(fen.to_string(), 13).with_time_budget(Duration::from_millis(1));
         let _ = p.mate_distance();
-        assert!(p.was_truncated(), "a 1 ms budget on a 9 s search must truncate");
+        assert!(
+            p.was_truncated(),
+            "a 1 ms budget on a 9 s search must truncate"
+        );
     }
 
     /// The mechanism must be completely inert when no budget and no flag are set.
@@ -1740,12 +1795,11 @@ mod tests {
         let fen = "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1";
         let plain = Position::new(fen.to_string(), 7).principal_variation();
         let mut depths = Vec::new();
-        let reported = Position::new(fen.to_string(), 7)
-            .principal_variation_with_progress(|e| {
-                if let ProgressEvent::DepthFinished { depth, .. } = e {
-                    depths.push(depth);
-                }
-            });
+        let reported = Position::new(fen.to_string(), 7).principal_variation_with_progress(|e| {
+            if let ProgressEvent::DepthFinished { depth, .. } = e {
+                depths.push(depth);
+            }
+        });
         assert_eq!(plain, reported, "the two forms must return the same line");
         assert!(!depths.is_empty(), "at least one depth should be reported");
     }
@@ -1766,7 +1820,10 @@ mod tests {
     #[test]
     fn defender_heuristic_canary_known_tricky_mate() {
         let p = Position::new("8/8/8/8/8/8/4KP2/R1Qn3k w - - 0 1".to_string(), 3);
-        assert_eq!(p.mate_distance(), Some(3), "known-tricky mate must be found");
+        assert_eq!(
+            p.mate_distance(),
+            Some(3),
+            "known-tricky mate must be found"
+        );
     }
-
 }

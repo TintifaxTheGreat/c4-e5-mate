@@ -1,6 +1,6 @@
 [package]
 name = "c4-e5-mate"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Eugen Lindorfer"]
 edition = "2021"
 description = "A chess mate finder built on cozy-chess that enumerates every forced-mate line available to the side to move within a ply horizon."

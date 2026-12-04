@@ -299,7 +299,8 @@ fn cross_check_scattered() {
 #[test]
 fn cross_check_playouts() {
     let mut rng = Rng(0x5151_9a7e_1234_abcd);
-    let (mut checked, mut mates, mut castling, mut ep, mut mismatches, mut bounded_mismatches) = (0, 0, 0, 0, 0, 0);
+    let (mut checked, mut mates, mut castling, mut ep, mut mismatches, mut bounded_mismatches) =
+        (0, 0, 0, 0, 0, 0);
     while checked < 400 {
         let Some(b) = playout_position(&mut rng) else {
             continue;
