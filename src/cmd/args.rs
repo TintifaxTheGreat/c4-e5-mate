@@ -41,6 +41,11 @@ pub(crate) struct EpdOptions {
     pub(crate) limit: Option<usize>,
     pub(crate) verbose: bool,
     pub(crate) max_time: Option<f64>,
+    pub(crate) memo_mb: Option<usize>,
+    /// Number of positions to search concurrently. Each position is searched
+    /// single-threaded; `--threads N` here means N independent positions in
+    /// flight, not N threads per position.
+    pub(crate) threads: usize,
 }
 
 fn usage() -> ! {
@@ -48,7 +53,7 @@ fn usage() -> ! {
         "usage: c4-e5-mate --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS] [--threads N]"
     );
     eprintln!(
-        "       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS]"
+        "       c4-e5-mate --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS] [--memo-mb N] [--threads N]"
     );
     std::process::exit(2);
 }
@@ -156,9 +161,6 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 let value = args
                     .next()
                     .ok_or_else(|| "missing value for --memo-mb".to_string())?;
-                if epd_file.is_some() {
-                    return Err("--memo-mb belongs to --fen mode, not --epd mode".to_string());
-                }
                 memo_mb = Some(
                     value
                         .parse()
@@ -192,9 +194,6 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 max_time = Some(secs);
             }
             "--threads" => {
-                if epd_file.is_some() {
-                    return Err("--threads belongs to --fen mode, not --epd mode".to_string());
-                }
                 let value = args
                     .next()
                     .ok_or_else(|| "missing value for --threads".to_string())?;
@@ -286,6 +285,8 @@ pub(crate) fn parse_args() -> Result<Box<dyn FnOnce()>, String> {
                 limit,
                 verbose,
                 max_time,
+                memo_mb,
+                threads,
             };
             run_epd_mode(&opts);
         })),

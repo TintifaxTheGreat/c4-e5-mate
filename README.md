@@ -49,8 +49,8 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS]
-cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS] [--threads N]
+cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS] [--memo-mb N] [--threads N]
 ```
 
 A bare argument is a value; a value prefixed with `@` is read from a file.
@@ -146,9 +146,9 @@ budget a position actually touched.
 
 ### `--memo-mb`: the transposition table
 
-The table is a fixed-size, 4-way bucketed array, allocated once and never
-grown; when a bucket is full the entry searched at the shallowest horizon is
-evicted. **Memory is therefore bounded by the allocation regardless of position
+The table is a fixed-size, 8-way bucketed array — eight 8-byte slots per
+64-byte cache line — allocated once and never grown; when a bucket is full the
+entry searched at the shallowest horizon is evicted. **Memory is therefore bounded by the allocation regardless of position
 complexity**, and the answer never depends on the table size — a smaller table
 simply recomputes more.
 
@@ -226,6 +226,48 @@ whole subtrees. Also unconditional.
 
 > **Warning:** a single deep position can allocate gigabytes. Use `--max-mate`
 > and `--limit` to bound how deep and how many positions are attempted.
+
+### `--threads`: parallel search
+
+`--threads N` runs the search on N threads. **The default is 1**, deliberately:
+a single-threaded search visits a deterministic number of nodes, and that node
+count is the project's sharpest regression detector. Parallel runs do not
+reproduce it. Every benchmark and every comparison in this repository is
+measured at `--threads 1` for that reason.
+
+Parallelism is also available over UCI as the standard `Threads` option.
+
+**Correctness is unaffected.** Threads only change the order in which work is
+done, never the result: the mate distance and the set of optimal root moves are
+identical at every thread count. The transposition table is shared, which is
+safe here in a way it would not be for a playing engine, because every entry is
+a *fact* — a proven mate distance, or a proven absence of one within some
+horizon — and a fact is true regardless of which thread established it.
+
+What you can expect depends entirely on the position, and the spread is large:
+
+| position | 1 thread | 8 threads | |
+|---|---|---|---|
+| 50 root moves, top move 42.6% of the work | 420.5 s | **113.6 s** | **3.70x** |
+| 32 root moves, top move 96.4% of the work | 28.5 s | 27.9 s | 1.02x |
+| 2,333-node search | 0.024 s | 0.024 s | unchanged |
+
+**The dominant factor is how evenly the work is spread across root moves.** Run
+`--profile-root` to see that distribution for your position: if one move holds
+almost all the time, extra threads have nothing to do, and no amount of them
+will help.
+
+Two further notes for anyone extending this:
+
+- **Splitting is confined to alpha nodes** — the mating side's. Defender nodes
+  stop as soon as one reply survives, so splitting them speculates against the
+  move ordering and was measured at **3.4x more nodes**. It is deliberately not
+  done.
+- **Parallel search here searches slightly *fewer* nodes, not more** — about 6%
+  fewer on the position above. Threads share the best proven mate distance
+  found so far, and a short mate discovered by a later root move tightens the
+  horizon for siblings sooner than a sequential pass would have reached it.
+  That is the opposite of the usual expectation for parallel search.
 
 ## Performance and memory
 

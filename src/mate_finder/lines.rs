@@ -37,7 +37,7 @@ impl Position {
     ///
     /// A line longer than the search horizon cannot be an optimal mate line, so
     /// it is rejected up front.
-    fn verify_line_with(&self, moves: &[Move], cache: &Memo) -> bool {
+    pub(crate) fn verify_line_with(&self, moves: &[Move], cache: &Memo) -> bool {
         if moves.len() > self.max_ply {
             return false;
         }

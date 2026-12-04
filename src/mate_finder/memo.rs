@@ -67,11 +67,19 @@ pub(crate) type Memo = FixedTable;
 /// ```text
 /// bits [63:21]  43-bit key tag   (high 43 bits of the Zobrist hash)
 /// bits [20:14]   7-bit horizon   (1–127; 0 means empty)
-/// bits  [13:7]   7-bit failed_depth
-/// bits   [6:0]   7-bit exact     (0 means absent; 1–127 is the mate distance)
+/// bits  [13:8]   UNUSED (6 bits, reserved)
+/// bit      [7]   kind flag       (1 = exact distance, 0 = failure bound)
+/// bits   [6:0]   7-bit value     (mate distance if kind=1; failure depth if kind=0)
 /// ```
 ///
 /// Eight slots fill one 64-byte cache line, so a probe costs one cache miss.
+///
+/// **Why `exact` and `failed_depth` are merged.** The two fields were mutually
+/// exclusive: an exact distance answers every query at any horizon, so
+/// `failed_depth` is only read when `exact` is absent. Packing them into one
+/// field plus a kind bit saves 6 bits, which makes room for the cost field.
+/// When kind=1, `Slot::entry` synthesises `failed_depth = value - 1`: a mate
+/// at `d` implies no mate within `d - 1`, so this is truthful and free.
 ///
 /// **Why 43 bits suffices for the key tag.** The bucket index routes by the
 /// low bits of the hash (`key & mask`), so the tag only has to distinguish
@@ -85,42 +93,42 @@ pub(crate) type Memo = FixedTable;
 /// leaves bits 2–20 unchecked, giving 1/2^(2+43) = 1/2^45 per probe. Even
 /// this is well below the hardware error rate.
 ///
-/// The old argument here objected to a 16-bit tag, where ~1.5×10^-5 false
-/// hits per lookup would yield thousands of wrong answers across 10^8 probes;
-/// 43 bits plus the index makes that inapplicable.
-///
 /// A false hit is additionally bounded in consequence: it shortcuts one node's
 /// re-search and cannot fabricate a proof that does not exist, because every
 /// claimed mate line is verified by replaying it.
 ///
 /// **Eviction priority.** `horizon` records the search depth at insert time.
 /// A full bucket evicts the shallowest slot to keep the deep ones, which are
-/// enormously more expensive to recompute. Using the entry's mate distance for
-/// this priority cost 6.8% more nodes on the dense 13-ply position, growing
-/// as the table shrank.
+/// enormously more expensive to recompute.
 ///
 /// **Zero means empty.** `eval_node` never inserts with `remaining == 0`, so
 /// a live slot always has `horizon >= 1`. The all-zero slot is therefore the
 /// empty sentinel, which lets the table be allocated as lazily-faulted zero
-/// pages. `exact == 0` means no exact distance known; stored distances are
-/// always at least 1. All fields are clamped to 127 (7 bits) on insert,
-/// consistent with the `--max-ply` cap introduced with this layout.
+/// pages. All value fields are clamped to 127 (7 bits) on insert, consistent
+/// with the `--max-ply` cap.
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 pub(crate) struct Slot(u64);
 
 const KEY_SHIFT: u32 = 21; // 64 − 43
-const HORIZON_SHIFT: u32 = 14; // 7 + 7
-const FD_SHIFT: u32 = 7;
+const HORIZON_SHIFT: u32 = 14;
+const KIND_SHIFT: u32 = 7;
 const FIELD_MASK: u64 = 0x7F;
 
 impl Slot {
     fn new(key: u64, entry: Entry, remaining: usize) -> Self {
         let tag = key >> KEY_SHIFT;
         let horizon = remaining.min(127) as u64;
-        let exact = entry.exact.map_or(0, |v| v.min(127) as u64);
-        let failed_depth = (entry.failed_depth as usize).min(127) as u64;
-        Slot((tag << KEY_SHIFT) | (horizon << HORIZON_SHIFT) | (failed_depth << FD_SHIFT) | exact)
+        let (kind, value) = match entry.exact {
+            Some(v) => (1u64, (v as usize).min(127) as u64),
+            None => (0u64, (entry.failed_depth as usize).min(127) as u64),
+        };
+        Slot(
+            (tag << KEY_SHIFT)
+                | (horizon << HORIZON_SHIFT)
+                | (kind << KIND_SHIFT)
+                | value,
+        )
     }
 
     fn horizon(self) -> u64 {
@@ -132,10 +140,18 @@ impl Slot {
     }
 
     fn entry(self) -> Entry {
-        let exact = (self.0 & FIELD_MASK) as u16;
-        Entry {
-            exact: if exact == 0 { None } else { Some(exact) },
-            failed_depth: ((self.0 >> FD_SHIFT) & FIELD_MASK) as u16,
+        let kind = (self.0 >> KIND_SHIFT) & 1;
+        let value = (self.0 & FIELD_MASK) as u16;
+        if kind == 1 {
+            Entry {
+                exact: Some(value),
+                failed_depth: value - 1, // mate at d implies no mate within d-1
+            }
+        } else {
+            Entry {
+                exact: None,
+                failed_depth: value,
+            }
         }
     }
 }
@@ -354,7 +370,8 @@ impl FixedTable {
             let idx = base + i;
             let slot = Slot(self.slots[idx].load(Ordering::Relaxed));
             if slot.horizon() != 0 && slot.matches_key(key) {
-                self.slots[idx].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
+                self.slots[idx]
+                    .store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
                 return;
             }
         }
@@ -363,7 +380,8 @@ impl FixedTable {
             let idx = base + i;
             let slot = Slot(self.slots[idx].load(Ordering::Relaxed));
             if slot.horizon() == 0 {
-                self.slots[idx].store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
+                self.slots[idx]
+                    .store(Slot::new(key, entry, remaining).0, Ordering::Relaxed);
                 self.len.fetch_add(1, Ordering::Relaxed);
                 return;
             }
@@ -402,7 +420,11 @@ mod tests {
 
     fn same(a: Option<Entry>, b: Option<Entry>) -> bool {
         match (a, b) {
-            (Some(x), Some(y)) => x.exact == y.exact && x.failed_depth == y.failed_depth,
+            (Some(x), Some(y)) => {
+                // When exact is present, failed_depth is synthesised as exact-1 and
+                // need not match the original value passed to insert.
+                x.exact == y.exact && (x.exact.is_some() || x.failed_depth == y.failed_depth)
+            }
             (None, None) => true,
             _ => false,
         }
@@ -462,7 +484,7 @@ mod tests {
             exact: Some(2),
             failed_depth: 0,
         };
-        // stride must be >= 2^22 so the two keys differ in bit 22+, giving
+        // stride must be >= 2^21 so the two keys differ in bit 21+, giving
         // distinct 43-bit tags (key >> 21) despite matching low bucket-index bits.
         let k1 = 0x1000u64;
         let k2 = 0x1000 + 0x400000u64;
@@ -476,7 +498,7 @@ mod tests {
     #[test]
     fn deep_entry_evicts_shallow_one() {
         let t = FixedTable::with_megabytes(1);
-        // stride >= 2^22 so each key gets a distinct 43-bit tag (key >> 21).
+        // stride >= 2^21 so each key gets a distinct 43-bit tag (key >> 21).
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
@@ -502,8 +524,9 @@ mod tests {
         }
     }
 
+    /// Re-inserting an existing key updates in place (no eviction, all survive).
     #[test]
-    fn shallow_entry_into_deep_bucket_leaves_deep_intact() {
+    fn reinserting_existing_key_updates_in_place() {
         let t = FixedTable::with_megabytes(1);
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
@@ -516,6 +539,7 @@ mod tests {
         for k in &keys {
             t.insert(*k, Entry::default(), 9);
         }
+        // Re-insert base with a shallower horizon — hits the key-match path, no eviction.
         t.insert(base, Entry::default(), 1);
         for k in &keys {
             assert!(same(t.get(*k), Some(Entry::default())));

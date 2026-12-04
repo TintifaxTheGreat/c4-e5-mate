@@ -27,6 +27,10 @@ const NODE_PUBLISH_INTERVAL: u64 = 65_536;
 /// because a single root move can hold most of a depth's work.
 const PROGRESS_PLIES: usize = 2;
 
+/// Minimum `remaining` depth before a node is worth splitting. Below this the
+/// subtrees are too small to cover the rayon task overhead (~10 k node floor).
+const SPLIT_MIN_REMAINING: usize = 7;
+
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
     /// Emitted before the search at `depth` begins.
@@ -545,9 +549,12 @@ impl Position {
         self.misses.set(self.misses.get() + 1);
 
         let result: Option<usize> = if is_alpha {
-            if ply == 0 && self.threads > 1 && remaining >= 7 {
-                // YBWC: collect all root moves, search the first alone to get
-                // the narrowing bound, then par_iter the rest.
+            if ply == 0 && self.threads > 1 && remaining >= SPLIT_MIN_REMAINING {
+                // YBWC: alpha nodes only. Splitting defender nodes inflates node
+                // count — many replies means parallel tasks speculate past the
+                // first capture refutation; few replies (checks) means nothing
+                // to split. Collect all root moves, search the first alone to
+                // get the narrowing bound, then par_iter the rest.
                 let mut moves: Vec<Move> = Vec::new();
                 self.for_each_alpha_move(board, remaining, |mv| moves.push(mv));
                 if tracked {
@@ -688,6 +695,10 @@ impl Position {
                 }
             }
         } else {
+            // Defender nodes are always sequential. Splitting them wastes nodes:
+            // many replies means capture-first refutes in one or two and parallel
+            // tasks speculate past the refutation; few replies (checks) means
+            // there is nothing worth splitting. Alpha-only is correct policy.
             let mut max_d = 0;
             let mut all_win = true;
             let enemy = board.colors(!board.side_to_move());
@@ -804,6 +815,25 @@ impl Position {
     pub fn mate_distance(&self) -> Option<usize> {
         let cache = self.memo_for();
         self.distance_with(&cache)
+    }
+
+    /// Like [`mate_distance`] but searches using `cache` instead of allocating
+    /// a fresh one. Reusing a cache across positions is sound: entries are
+    /// proven facts keyed by Zobrist hash and remain valid for any board that
+    /// reaches the same position.
+    pub fn mate_distance_cached(&self, cache: &PositionCache) -> Option<usize> {
+        self.distance_with(&cache.0)
+    }
+
+    /// Like [`check_line`] but uses `cache` instead of allocating a fresh one.
+    pub fn check_line_cached(
+        &self,
+        moves: &[Move],
+        cache: &PositionCache,
+    ) -> (Option<usize>, bool) {
+        let distance = self.distance_with(&cache.0);
+        let ok = self.verify_line_with(moves, &cache.0);
+        (distance, ok)
     }
 
     /// Returns the forced-mate distance in plies, reporting progress via the
@@ -1202,6 +1232,30 @@ fn read_vm_hwm_kb() -> Option<usize> {
         }
     }
     None
+}
+
+/// A reusable search memo for a single worker thread.
+///
+/// Obtain one via [`Position::new_cache`] and pass it to
+/// [`Position::mate_distance_cached`] or [`Position::check_line_cached`].
+/// A single `PositionCache` may be reused across many positions: entries are
+/// proven facts (exact mate distance, or proven-no-mate-within-N bounds) keyed
+/// by Zobrist hash, so a hit from an earlier position is still valid for any
+/// later position that reaches the same board.
+pub struct PositionCache(FixedTable);
+
+impl Position {
+    /// Allocates a fresh cache sized according to this position's `--memo-mb`
+    /// setting. Pass the result to [`mate_distance_cached`] or
+    /// [`check_line_cached`] and reuse it across positions on the same thread.
+    ///
+    /// Note on memory: with N concurrent workers each holding a cache, the
+    /// address-space reservation is `N * memo_mb`. Because [`zeroed_slots`]
+    /// uses `alloc_zeroed` + `MADV_HUGEPAGE`, resident memory only tracks pages
+    /// actually touched — far less than the full reservation.
+    pub fn new_cache(&self) -> PositionCache {
+        PositionCache(self.memo_for())
+    }
 }
 
 #[cfg(test)]
