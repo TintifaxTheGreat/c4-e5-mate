@@ -47,30 +47,38 @@ fn progress_for(opts: &FenOptions) -> Progress {
 }
 
 fn build_position(opts: &FenOptions) -> Position {
-    let position = Position::new(opts.fen.clone(), opts.max_ply)
-        .with_min_cache_horizon(opts.min_cache_horizon);
+    let position = Position::new(opts.fen.clone(), opts.max_ply);
     let position = match opts.memo_mb {
         Some(mb) => position.with_memo_mb(mb),
         None => position,
     };
-    if opts.forced {
+    let position = if opts.forced {
         position.with_forced()
     } else {
         position
-    }
+    };
+    let position = if opts.profile_root {
+        position.with_profile_root()
+    } else {
+        position
+    };
+    let position = match opts.max_time {
+        Some(secs) => position.with_time_budget(std::time::Duration::from_secs_f64(secs)),
+        None => position,
+    };
+    position.with_threads(opts.threads)
 }
 
 fn print_stats(position: &Position) {
     let stats = position.stats();
     eprintln!(
-        "stats: nodes={} probes={} exact_hits={} failed_hits={} misses={} inserts={} insert_skips={} peak_entries={} table_mb={} peak_rss_mb={}",
+        "stats: nodes={} probes={} exact_hits={} failed_hits={} misses={} inserts={} peak_entries={} table_mb={} peak_rss_mb={}",
         stats.nodes,
         stats.probes,
         stats.exact_hits,
         stats.failed_hits,
         stats.misses,
         stats.inserts,
-        stats.insert_skips,
         stats.peak_entries,
         stats.table_mb,
         stats.peak_rss_mb,
@@ -95,6 +103,40 @@ fn print_stats(position: &Position) {
     }
 }
 
+/// Prints the per-root-move cost distribution for the deepest depth searched.
+///
+/// The share column is what matters: if one move dominates, splitting the root
+/// across threads cannot help, because the other threads run out of work while
+/// that subtree is still being proven.
+fn print_root_profile(position: &Position) {
+    let mut profile = position.root_profile();
+    if profile.is_empty() {
+        eprintln!("root profile: no data");
+        return;
+    }
+    let total: f64 = profile.iter().map(|(_, d)| d.as_secs_f64()).sum();
+    profile.sort_by_key(|a| std::cmp::Reverse(a.1));
+    eprintln!(
+        "root profile: {} moves, {:.3} s total",
+        profile.len(),
+        total
+    );
+    for (i, (mv, d)) in profile.iter().enumerate() {
+        let share = if total > 0.0 {
+            100.0 * d.as_secs_f64() / total
+        } else {
+            0.0
+        };
+        eprintln!(
+            "  {:>2}. {:<8} {:>9.3} s  {:>5.1}%",
+            i + 1,
+            mv.to_string(),
+            d.as_secs_f64(),
+            share
+        );
+    }
+}
+
 /// Reports the forced-mate distance once, then every root move that achieves
 /// it, one per line in standard algebraic notation.
 ///
@@ -103,6 +145,7 @@ fn print_stats(position: &Position) {
 /// it per move would be noise.
 fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
+    let time_start = time::Instant::now();
     let position = build_position(opts);
     let mut progress = progress_for(opts);
     progress.set_node_counter(position.node_counter());
@@ -118,6 +161,9 @@ fn run_best_mode(opts: &FenOptions) {
     if opts.stats {
         print_stats(&position);
     }
+    if opts.profile_root {
+        print_root_profile(&position);
+    }
 
     let (mut out, _label) = open_destination(&destination);
     match found {
@@ -127,6 +173,20 @@ fn run_best_mode(opts: &FenOptions) {
                 writeln!(out, "{}", util::display_san_move(&position.board, *mv))
                     .expect("Cannot write output.");
             }
+            if position.was_truncated() {
+                eprintln!(
+                    "note: search was truncated; mate proven at depth {} within the time budget",
+                    plies
+                );
+            }
+        }
+        None if position.was_truncated() => {
+            writeln!(
+                out,
+                "search truncated after {:.1} s; no forced mate proven",
+                time_start.elapsed().as_secs_f64()
+            )
+            .expect("Cannot write output.");
         }
         None => {
             writeln!(out, "no forced mate within {} plies", position.max_ply)
@@ -160,6 +220,19 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
 
     if opts.stats {
         print_stats(&position);
+    }
+    if opts.profile_root {
+        print_root_profile(&position);
+    }
+
+    let truncated = position.was_truncated();
+    let elapsed = time_start.elapsed();
+
+    if truncated {
+        eprintln!(
+            "search truncated after {:.1} s; no forced mate proven",
+            elapsed.as_secs_f64()
+        );
     }
 
     let (mut out, label) = open_destination(&destination);
@@ -212,7 +285,6 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
     }
 
     out.flush().expect("Cannot flush output.");
-    let elapsed = time_start.elapsed();
     report_summary(to_stdout, elapsed, count, &label);
 }
 

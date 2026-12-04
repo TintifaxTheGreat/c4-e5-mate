@@ -3,10 +3,13 @@ use super::checks::check_masks;
 use super::checks::validate_check_gen;
 use super::constants::*;
 use super::memo::{Entry, FixedTable, Memo};
-use cozy_chess::{Board, GameStatus, Move};
+use cozy_chess::{
+    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, BitBoard,
+    Board, Color, GameStatus, Move, Piece, Rank, Square,
+};
 use std::cell::Cell;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,10 +25,19 @@ pub(crate) const UNTRACKED_PLY: usize = usize::MAX / 2;
 /// nodes per second this publishes often enough to look continuous.
 const NODE_PUBLISH_INTERVAL: u64 = 65_536;
 
+/// Divisor applied to a defender reply's score when the reply sets up a check
+/// for the next ply. A lower score is searched first, so the discount promotes
+/// replies that constrain the attacker. Set to 1 to disable the term.
+const DELAY_DISCOUNT: i32 = 2;
+
 /// How many plies below the root report move-by-move progress. Two gives the
 /// bar roughly a few hundred steps instead of a few dozen, which matters
 /// because a single root move can hold most of a depth's work.
 const PROGRESS_PLIES: usize = 2;
+
+/// Minimum `remaining` depth before a node is worth splitting. Below this the
+/// subtrees are too small to cover the rayon task overhead (~10 k node floor).
+const SPLIT_MIN_REMAINING: usize = 7;
 
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
@@ -53,9 +65,11 @@ pub struct SearchStats {
     pub misses: u64,
     /// Entries inserted into the memo.
     pub inserts: u64,
-    /// Inserts skipped by the minimum cache horizon.
-    pub insert_skips: u64,
     /// Largest number of live memo entries seen.
+    ///
+    /// With `--threads N > 1` this is approximate: each worker tracks the table
+    /// size independently and the per-worker peaks are merged by taking the
+    /// maximum. The true peak may be higher than any single worker observed.
     pub peak_entries: u64,
     /// Inserts per remaining-horizon value; sums to `inserts`.
     pub horizon_inserts: [u64; HORIZON_BUCKETS],
@@ -81,7 +95,6 @@ pub struct Position {
     failed_hits: Cell<u64>,
     misses: Cell<u64>,
     inserts: Cell<u64>,
-    insert_skips: Cell<u64>,
     nodes: Cell<u64>,
     /// Mirrors the `nodes` counter for readers on other threads. Published
     /// every `NODE_PUBLISH_INTERVAL` nodes rather than on every node, because
@@ -96,14 +109,32 @@ pub struct Position {
     published_total: [Arc<AtomicU64>; PROGRESS_PLIES],
     peak_entries: Cell<u64>,
     horizon_inserts: [Cell<u64>; HORIZON_BUCKETS],
-    /// Nodes whose remaining horizon is below this value are not memoised.
-    /// The default of 1 inserts every non-terminal node, reproducing the
-    /// unfiltered table; raising it trades memory for recomputation.
-    min_cache_horizon: usize,
     memo_mb: Option<usize>,
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
     pub(crate) forced: bool,
+    /// Wall time spent in each root move during the last depth searched,
+    /// recorded only when [`Position::profile_root`] is set.
+    root_profile: std::cell::RefCell<Vec<(Move, Duration)>>,
+    /// Whether to record per-root-move wall times. Off by default; the timing
+    /// calls sit in the move loop at ply 0 only, so the overhead is a few
+    /// dozen `Instant::now` calls per depth.
+    profile_root: bool,
+    /// Number of threads used to evaluate root moves in `best_moves`.
+    /// 1 (the default) is the canonical, deterministic, byte-identical path.
+    threads: usize,
+    /// Cleared to stop the search. Shared so an external `stop` can clear it
+    /// from another thread. Always present so the hot-path check is a single
+    /// relaxed load with no `Option` branch.
+    running: Arc<AtomicBool>,
+    /// Wall-clock deadline, checked only at node-publish boundaries, so a
+    /// budget costs one clock read per `NODE_PUBLISH_INTERVAL` nodes rather
+    /// than a thread.
+    deadline: Option<Instant>,
+    /// Set when a node actually returned early because the search was stopped.
+    /// Distinct from `running` being false: a deadline that expires after the
+    /// search has already finished truncates nothing.
+    aborted: Cell<bool>,
 }
 
 impl Position {
@@ -111,7 +142,8 @@ impl Position {
     ///
     /// # Panics
     ///
-    /// Panics if `max_ply` is even, or if `fen` does not parse as a valid FEN.
+    /// Panics if `max_ply` is even, exceeds `MAX_TABLE_PLY` (127), or if `fen`
+    /// does not parse as a valid FEN.
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
@@ -125,7 +157,18 @@ impl Position {
     /// This is the single initialiser list shared by [`Position::new`] and
     /// `Default`, so a new field cannot be added to one and forgotten in the
     /// other.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_ply` exceeds `MAX_TABLE_PLY`, because the transposition
+    /// table stores plies in 7-bit fields and a larger value would silently
+    /// truncate a proven mate distance into a wrong answer.
     fn with_board(board: Board, max_ply: usize) -> Self {
+        assert!(
+            max_ply <= MAX_TABLE_PLY,
+            "max_ply {max_ply} exceeds MAX_TABLE_PLY {MAX_TABLE_PLY}; \
+             plies are stored in 7-bit table fields"
+        );
         Self {
             max_ply,
             published_done: std::array::from_fn(|_| Arc::new(AtomicU64::new(0))),
@@ -136,28 +179,19 @@ impl Position {
             failed_hits: Cell::new(0),
             misses: Cell::new(0),
             inserts: Cell::new(0),
-            insert_skips: Cell::new(0),
             nodes: Cell::new(0),
             published_nodes: Arc::new(AtomicU64::new(0)),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
-            min_cache_horizon: 1,
             memo_mb: None,
             forced: false,
+            root_profile: std::cell::RefCell::new(Vec::new()),
+            profile_root: false,
+            threads: 1,
+            running: Arc::new(AtomicBool::new(true)),
+            deadline: None,
+            aborted: Cell::new(false),
         }
-    }
-
-    /// Sets the minimum remaining horizon at which a node may be memoised.
-    ///
-    /// A node whose query horizon is below this value is not inserted, so the
-    /// table keeps only entries that answer questions more expensive than a
-    /// move generation to recompute. The default is 1, which inserts every
-    /// non-terminal node. Omitting an insert is always safe: a later miss
-    /// triggers a real search and returns the same answer, so no false fact can
-    /// enter the memo.
-    pub fn with_min_cache_horizon(mut self, horizon: usize) -> Self {
-        self.min_cache_horizon = horizon;
-        self
     }
 
     /// Sets the transposition table to a fixed-size table of `mb` megabytes.
@@ -185,6 +219,52 @@ impl Position {
         self
     }
 
+    /// Shares an external stop flag. Clearing it stops the search.
+    pub fn with_stop_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.running = flag;
+        self
+    }
+
+    /// Stops the search once `budget` has elapsed.
+    pub fn with_time_budget(mut self, budget: Duration) -> Self {
+        self.deadline = Some(Instant::now() + budget);
+        self
+    }
+
+    /// True when the search ended because it was stopped rather than because
+    /// the horizon was exhausted. A truncated search proves nothing about the
+    /// absence of a mate; it may still have proven one at a completed depth.
+    pub fn was_truncated(&self) -> bool {
+        self.aborted.get()
+    }
+
+    /// Sets the number of threads used to evaluate root moves in `best_moves`.
+    ///
+    /// `1` (the default) is the canonical deterministic mode: behaviour and
+    /// node counts are byte-identical to the pre-threading baseline, and all
+    /// committed benchmarks run at `--threads 1`. Values above 1 parallelise
+    /// the root-move evaluation loop using Rayon work-stealing; the search
+    /// itself (the iterative-deepening inside each root move) remains sequential.
+    ///
+    /// `n` is clamped to 1 on the low side by the caller; there is no internal
+    /// upper bound, but Rayon will not use more threads than its global pool.
+    pub fn with_threads(mut self, n: usize) -> Self {
+        self.threads = n.max(1);
+        self
+    }
+
+    /// Enables per-root-move timing, readable afterwards with [`Position::root_profile`].
+    pub fn with_profile_root(mut self) -> Self {
+        self.profile_root = true;
+        self
+    }
+
+    /// The per-root-move wall times recorded for the last depth searched, in
+    /// generation order. Empty unless profiling was enabled.
+    pub fn root_profile(&self) -> Vec<(Move, Duration)> {
+        self.root_profile.borrow().clone()
+    }
+
     /// Returns the memo to use for a search, falling back to a default-sized
     /// fixed table when no size has been configured.
     pub(crate) fn memo_for(&self) -> FixedTable {
@@ -210,24 +290,104 @@ impl Position {
             failed_hits: self.failed_hits.get(),
             misses: self.misses.get(),
             inserts: self.inserts.get(),
-            insert_skips: self.insert_skips.get(),
             peak_entries: self.peak_entries.get(),
             horizon_inserts,
-            table_mb: self.memo_mb.unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
+            table_mb: self
+                .memo_mb
+                .unwrap_or_else(crate::mate_finder::memo::default_memo_mb),
             peak_rss_mb: peak_rss_mb(),
         }
     }
 
-    /// Applies `f` to every move the mating side may consider at this node.
+    /// Creates a worker copy of this `Position` for use in one search task.
     ///
-    /// Extracted so the root can be counted and then evaluated through one
-    /// implementation: a denominator derived from different generation rules
-    /// than the numerator would drift, and in `forced` mode the two differ.
+    /// The worker shares all `Arc` fields (`running`, `published_nodes`,
+    /// `published_done`, `published_total`) so it respects the global stop flag
+    /// and contributes to the progress bar. All `Cell` counters start at zero so
+    /// they can be summed across workers after the task finishes.
+    pub(crate) fn worker_clone(&self) -> Self {
+        Self {
+            max_ply: self.max_ply,
+            board: self.board.clone(),
+            probes: Cell::new(0),
+            exact_hits: Cell::new(0),
+            failed_hits: Cell::new(0),
+            misses: Cell::new(0),
+            inserts: Cell::new(0),
+            nodes: Cell::new(0),
+            published_nodes: Arc::clone(&self.published_nodes),
+            published_done: self.published_done.each_ref().map(Arc::clone),
+            published_total: self.published_total.each_ref().map(Arc::clone),
+            peak_entries: Cell::new(0),
+            horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
+            memo_mb: self.memo_mb,
+            forced: self.forced,
+            root_profile: std::cell::RefCell::new(Vec::new()),
+            profile_root: self.profile_root,
+            threads: 1,
+            running: Arc::clone(&self.running),
+            deadline: self.deadline,
+            aborted: Cell::new(false),
+        }
+    }
+
+    /// Adds all counter fields from `other` into `self`.
+    ///
+    /// `peak_entries` is a global property of the shared table; with multiple
+    /// workers it is approximate (each worker sees only the entries it inserted
+    /// and the ones already there at start). The merge takes the maximum rather
+    /// than summing, which is the least-wrong single value.
+    pub(crate) fn absorb_stats(&self, other: &Position) {
+        self.nodes.set(self.nodes.get() + other.nodes.get());
+        self.probes.set(self.probes.get() + other.probes.get());
+        self.exact_hits
+            .set(self.exact_hits.get() + other.exact_hits.get());
+        self.failed_hits
+            .set(self.failed_hits.get() + other.failed_hits.get());
+        self.misses.set(self.misses.get() + other.misses.get());
+        self.inserts.set(self.inserts.get() + other.inserts.get());
+        let op = other.peak_entries.get();
+        if op > self.peak_entries.get() {
+            self.peak_entries.set(op);
+        }
+        for (mine, theirs) in self
+            .horizon_inserts
+            .iter()
+            .zip(other.horizon_inserts.iter())
+        {
+            mine.set(mine.get() + theirs.get());
+        }
+        if other.aborted.get() {
+            self.aborted.set(true);
+        }
+    }
+
+    /// Visits every legal move for the side to move, checks first.
+    ///
+    /// When `remaining == 1` or `forced` is set the visit is restricted to the
+    /// check superset, because only a check can complete a mate at the final
+    /// ply and `forced` mode allows no quiet moves at all. Otherwise the visit
+    /// is a full enumeration in three ordered tiers: pieces whose source is in
+    /// `masks.sources` first, then pieces outside `sources` whose destination
+    /// is in `masks.dests`, then the rest. A superset is acceptable for
+    /// ordering because nothing is excluded, so the soundness argument that
+    /// makes a superset mandatory for filtering does not apply here.
+    ///
+    /// Two further tiers have been tried and rejected on measurement: captures
+    /// between the checks and the remainder (−0.10% nodes) and flight-square
+    /// coverage (~0%, and 2.16% *worse* at 13 plies). Both reorder only the
+    /// non-checking moves, and that residue is where mates are not. See
+    /// `plans/move-ordering.md` before proposing a fourth tier.
+    ///
+    /// Every legal move is emitted exactly once: pieces in `sources` are
+    /// consumed by pass 1 and excluded from the rest, while the other pieces
+    /// have their destinations partitioned two ways — `dests`, then `!dests`.
+    /// Those are disjoint and their union is everything.
     fn for_each_alpha_move(&self, board: &Board, remaining: usize, mut f: impl FnMut(Move)) {
+        let masks = check_masks(board);
         if remaining == 1 || self.forced {
             #[cfg(debug_assertions)]
             validate_check_gen(board);
-            let masks = check_masks(board);
             board.generate_moves_for(masks.sources, |moves| {
                 for mv in moves {
                     f(mv);
@@ -242,7 +402,21 @@ impl Position {
                 false
             });
         } else {
-            board.generate_moves(|moves| {
+            board.generate_moves_for(masks.sources, |moves| {
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= masks.dests;
+                for mv in moves {
+                    f(mv);
+                }
+                false
+            });
+            board.generate_moves_for(!masks.sources, |mut moves| {
+                moves.to &= !masks.dests;
                 for mv in moves {
                     f(mv);
                 }
@@ -302,6 +476,35 @@ impl Position {
     /// shorter mate needs *less* horizon, so lowering the bound can never prune
     /// one away.
     ///
+    /// The defender's reply score is a priority: lower is searched first.
+    /// Piece-type weights matter: flat 1/1/1 cost 30.5% over 3/5/7. The order
+    /// matters more than the values: ascending queen, rook, minor beats
+    /// descending by about 26% (C 20,688,718, F 20,716,080). The shipping set is
+    /// 2/3/4; 3/5/7 measured 0.93% better on the 12-case total, and that near
+    /// equivalence is why 2/3/4 was chosen. Totals sum nodes over the 12
+    /// `dense_deep` cases, measured 2026-12-04.
+    ///
+    /// A non-checking reply that could check the attacker next ply has its
+    /// score divided by `DELAY_DISCOUNT` (minimum 1), so it is searched
+    /// earlier. Detection intersects the piece's attacks from the reply's
+    /// destination with its attacks from the attacking king, current occupancy.
+    /// The term is skipped in forced mode: the mode already restricts the
+    /// attacker to checks, so a defender check threat adds little, and the
+    /// reordering measured 38.8% worse on the 31-ply forced case. At 2/3/4,
+    /// discount 2 was best: 14,521,753 before pawns and 14,466,733 with them,
+    /// against 16,527,161 term-off, a 12.5% net win driven by the biggest cases.
+    /// Some cases get worse (`m9-a` 2,014,415 to 2,922,494, `m12-c` 115,917 to
+    /// 296,093); that is the accepted trade, not a regression. The 3/5/7 sweep
+    /// also chose 2, 16,375,561 to 12,993,347.
+    ///
+    /// Pawns are covered too. Their checking squares are the attacker's pawn
+    /// attacks from its own king, and reachability uses the defender pawn's push
+    /// targets, not its attack set, because pawns attack diagonally but move
+    /// straight; promotions are excluded. Measured: `m12-b` -33%, `corpus_111`
+    /// -2.9%, `dense-13` -2.8%, total -0.38%. The hypothesis that motivated it
+    /// failed: it was added to fix the `m9-a` and `m12-c` regressions, and those
+    /// did not move.
+    ///
     /// Both outcomes are recorded. A success sets the exact distance; a failure
     /// raises `failed_depth` to the horizon just searched, since searching the
     /// same position again no deeper cannot find anything new. A failure under a
@@ -320,6 +523,10 @@ impl Position {
     /// is the mating side that has been mated, which loses the line rather than
     /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
     /// defender is not mated, so it is not a solution.
+    ///
+    /// On abort, the memo insert is skipped: omitting it costs a re-search and
+    /// never a wrong answer, whereas inserting would record a false
+    /// `failed_depth` for a node abandoned mid-search.
     ///
     /// In forced mode an alpha node considers only checking moves. The
     /// `check_masks` superset is used as a cheap prefilter: any check the side
@@ -344,12 +551,14 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         remaining: usize,
-        cache: &mut Memo,
+        cache: &Memo,
         ply: usize,
     ) -> Option<usize> {
-        // Callers outside the progress-reporting search pass `UNTRACKED_PLY`,
-        // so the ply alone decides whether this node reports progress.
         let tracked = ply < PROGRESS_PLIES;
+        if !self.running.load(Ordering::Relaxed) {
+            self.aborted.set(true);
+            return None;
+        }
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
             GameStatus::Drawn => return None,
@@ -362,9 +571,13 @@ impl Position {
 
         let nodes = self.nodes.get() + 1;
         self.nodes.set(nodes);
-        // Relaxed: single writer, monotonic counter, no other state depends on ordering.
         if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
             self.published_nodes.store(nodes, Ordering::Relaxed);
+            if let Some(deadline) = self.deadline {
+                if Instant::now() >= deadline {
+                    self.running.store(false, Ordering::Relaxed);
+                }
+            }
         }
         let key = board.hash();
         self.probes.set(self.probes.get() + 1);
@@ -386,59 +599,102 @@ impl Position {
         self.misses.set(self.misses.get() + 1);
 
         let result: Option<usize> = if is_alpha {
-            let mut min_d = usize::MAX;
-            let mut done = 0u64;
-            let evaluate = |mv: Move| {
+            if ply == 0 && self.threads > 1 && remaining >= SPLIT_MIN_REMAINING {
+                let mut moves: Vec<Move> = Vec::new();
+                self.for_each_alpha_move(board, remaining, |mv| moves.push(mv));
                 if tracked {
-                    done += 1;
-                    self.published_done[ply].store(done, Ordering::Relaxed);
-                    for deeper in (ply + 1)..PROGRESS_PLIES {
-                        self.published_total[deeper].store(0, Ordering::Relaxed);
+                    self.publish_progress(ply, 0, moves.len() as u64);
+                }
+                let mut min_d = usize::MAX;
+                if !moves.is_empty() {
+                    let first_mv = moves[0];
+                    if tracked {
+                        self.published_done[ply].fetch_add(1, Ordering::Relaxed);
+                        for deeper in (ply + 1)..PROGRESS_PLIES {
+                            self.published_total[deeper].store(0, Ordering::Relaxed);
+                        }
+                    }
+                    let mut child = board.clone();
+                    child.play_unchecked(first_mv);
+                    if !self.forced || !child.checkers().is_empty() {
+                        let timed = self.profile_root;
+                        let started = timed.then(Instant::now);
+                        let outcome = self.eval_node(&child, false, remaining - 1, cache, ply + 1);
+                        if let Some(t) = started {
+                            self.root_profile.borrow_mut().push((first_mv, t.elapsed()));
+                        }
+                        if let Some(d) = outcome {
+                            if d < min_d {
+                                min_d = d;
+                            }
+                        }
                     }
                 }
-                let mut child = board.clone();
-                child.play_unchecked(mv);
-                if self.forced && child.checkers().is_empty() {
-                    return;
+                if moves.len() > 1 {
+                    let shared_min = Arc::new(AtomicUsize::new(min_d));
+                    let tail_work: Vec<(Move, Option<Board>, Self)> = moves[1..]
+                        .iter()
+                        .map(|&mv| {
+                            let mut child = board.clone();
+                            child.play_unchecked(mv);
+                            if self.forced && child.checkers().is_empty() {
+                                (mv, None, self.worker_clone())
+                            } else {
+                                (mv, Some(child), self.worker_clone())
+                            }
+                        })
+                        .collect();
+                    use rayon::prelude::*;
+                    let results: Vec<(Option<usize>, Self)> = tail_work
+                        .into_par_iter()
+                        .map(|(mv, child_opt, worker)| {
+                            if tracked {
+                                worker.published_done[ply].fetch_add(1, Ordering::Relaxed);
+                                for deeper in (ply + 1)..PROGRESS_PLIES {
+                                    worker.published_total[deeper].store(0, Ordering::Relaxed);
+                                }
+                            }
+                            let outcome = if let Some(child) = child_opt {
+                                let cur = shared_min.load(Ordering::Relaxed);
+                                let horizon = if cur == usize::MAX {
+                                    remaining - 1
+                                } else {
+                                    cur.saturating_sub(1)
+                                };
+                                let timed = worker.profile_root;
+                                let started = timed.then(Instant::now);
+                                let out = worker.eval_node(&child, false, horizon, cache, ply + 1);
+                                if let Some(t) = started {
+                                    worker.root_profile.borrow_mut().push((mv, t.elapsed()));
+                                }
+                                if let Some(d) = out {
+                                    shared_min.fetch_min(d, Ordering::Relaxed);
+                                }
+                                out
+                            } else {
+                                None
+                            };
+                            (outcome, worker)
+                        })
+                        .collect();
+                    for (outcome, worker) in results {
+                        self.absorb_stats(&worker);
+                        if let Some(d) = outcome {
+                            if d < min_d {
+                                min_d = d;
+                            }
+                        }
+                    }
                 }
-                let horizon = if min_d == usize::MAX {
-                    remaining - 1
+                if min_d == usize::MAX {
+                    None
                 } else {
-                    min_d.saturating_sub(1)
-                };
-                if let Some(d) = self.eval_node(&child, false, horizon, cache, ply + 1) {
-                    if d < min_d {
-                        min_d = d;
-                    }
+                    Some(min_d + 1)
                 }
-            };
-            if tracked {
-                let mut total = 0usize;
-                self.for_each_alpha_move(board, remaining, |_| total += 1);
-                self.publish_progress(ply, 0, total as u64);
-            }
-            self.for_each_alpha_move(board, remaining, evaluate);
-            if min_d == usize::MAX {
-                None
             } else {
-                Some(min_d + 1)
-            }
-        } else {
-            let mut max_d = 0;
-            let mut all_win = true;
-            let enemy = board.colors(!board.side_to_move());
-            if tracked {
-                let mut total = 0usize;
-                board.generate_moves(|moves| {
-                    total += moves.len();
-                    false
-                });
-                self.publish_progress(ply, 0, total as u64);
-            }
-            let mut done = 0u64;
-            board.generate_moves(|mut moves| {
-                moves.to &= enemy;
-                for mv in moves {
+                let mut min_d = usize::MAX;
+                let mut done = 0u64;
+                let evaluate = |mv: Move| {
                     if tracked {
                         done += 1;
                         self.published_done[ply].store(done, Ordering::Relaxed);
@@ -448,47 +704,136 @@ impl Position {
                     }
                     let mut child = board.clone();
                     child.play_unchecked(mv);
-                    match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                        Some(d) => {
-                            if d > max_d {
-                                max_d = d;
-                            }
+                    if self.forced && child.checkers().is_empty() {
+                        return;
+                    }
+                    let horizon = if min_d == usize::MAX {
+                        remaining - 1
+                    } else {
+                        min_d.saturating_sub(1)
+                    };
+                    let timed = self.profile_root && ply == 0;
+                    let started = timed.then(Instant::now);
+                    let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
+                    if let Some(t) = started {
+                        self.root_profile.borrow_mut().push((mv, t.elapsed()));
+                    }
+                    if let Some(d) = outcome {
+                        if d < min_d {
+                            min_d = d;
                         }
-                        None => {
-                            all_win = false;
-                            break;
+                    }
+                };
+                if tracked {
+                    let mut total = 0usize;
+                    self.for_each_alpha_move(board, remaining, |_| total += 1);
+                    self.publish_progress(ply, 0, total as u64);
+                }
+                self.for_each_alpha_move(board, remaining, evaluate);
+                if min_d == usize::MAX {
+                    None
+                } else {
+                    Some(min_d + 1)
+                }
+            }
+        } else {
+            let mut max_d = 0;
+            let mut all_win = true;
+            let att = !board.side_to_move();
+            let att_king = board.king(att);
+            let att_bb = board.colors(att);
+            let (att_total, att_counts) = att_move_counts(board, att);
+            let occ = board.occupied();
+            let check_from_bishop = get_bishop_moves(att_king, occ);
+            let check_from_rook = get_rook_moves(att_king, occ);
+            let check_sources = CheckSources {
+                knight: get_knight_moves(att_king),
+                bishop: check_from_bishop,
+                rook: check_from_rook,
+                queen: check_from_bishop | check_from_rook,
+                pawn: get_pawn_attacks(att_king, att),
+            };
+
+            let mut scored: Vec<(i32, Move)> = Vec::new();
+            board.generate_moves(|mv_list| {
+                for mv in mv_list {
+                    let is_cap = att_bb.has(mv.to);
+                    let score = if let Some(ck_piece) = gives_direct_check(mv, board, att_king, att)
+                    {
+                        let att_after = if is_cap {
+                            att_bb ^ mv.to.bitboard()
+                        } else {
+                            att_bb
+                        };
+                        let att_king_escapes =
+                            (get_king_moves(att_king) & !att_after).len().max(1) as i32;
+                        let base_check_priority: i32 = match ck_piece {
+                            Piece::Queen => 2,
+                            Piece::Rook => 3,
+                            _ => 4,
+                        };
+                        let check_priority = if is_cap {
+                            let cap_mat: i32 = match board.piece_on(mv.to) {
+                                Some(Piece::Queen) => 9,
+                                Some(Piece::Rook) => 5,
+                                Some(Piece::Bishop) | Some(Piece::Knight) => 3,
+                                Some(Piece::Pawn) => 1,
+                                _ => 0,
+                            };
+                            (base_check_priority - cap_mat / 3).max(1)
+                        } else {
+                            base_check_priority
+                        };
+                        att_king_escapes * check_priority
+                    } else {
+                        let att_breadth = (att_total as i32
+                            - if is_cap {
+                                att_counts[mv.to as usize] as i32
+                            } else {
+                                0
+                            })
+                        .max(1);
+                        let breadth_priority = (att_breadth * 7 / 8).max(1);
+                        let score = att_breadth * breadth_priority;
+                        if !self.forced && sets_up_check(mv, board, occ, &check_sources) {
+                            (score / DELAY_DISCOUNT).max(1)
+                        } else {
+                            score
                         }
+                    };
+                    scored.push((score, mv));
+                }
+                false
+            });
+
+            if tracked {
+                self.publish_progress(ply, 0, scored.len() as u64);
+            }
+
+            scored.sort_unstable_by_key(|&(k, _)| k);
+
+            let mut done = 0u64;
+            for (_, mv) in &scored {
+                if tracked {
+                    done += 1;
+                    self.published_done[ply].store(done, Ordering::Relaxed);
+                    for deeper in (ply + 1)..PROGRESS_PLIES {
+                        self.published_total[deeper].store(0, Ordering::Relaxed);
                     }
                 }
-                !all_win
-            });
-            if all_win {
-                board.generate_moves(|mut moves| {
-                    moves.to &= !enemy;
-                    for mv in moves {
-                        if tracked {
-                            done += 1;
-                            self.published_done[ply].store(done, Ordering::Relaxed);
-                            for deeper in (ply + 1)..PROGRESS_PLIES {
-                                self.published_total[deeper].store(0, Ordering::Relaxed);
-                            }
-                        }
-                        let mut child = board.clone();
-                        child.play_unchecked(mv);
-                        match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                            Some(d) => {
-                                if d > max_d {
-                                    max_d = d;
-                                }
-                            }
-                            None => {
-                                all_win = false;
-                                break;
-                            }
+                let mut child = board.clone();
+                child.play_unchecked(*mv);
+                match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
+                    Some(d) => {
+                        if d > max_d {
+                            max_d = d;
                         }
                     }
-                    !all_win
-                });
+                    None => {
+                        all_win = false;
+                        break;
+                    }
+                }
             }
             if all_win {
                 Some(max_d + 1)
@@ -496,11 +841,6 @@ impl Position {
                 None
             }
         };
-
-        if remaining < self.min_cache_horizon {
-            self.insert_skips.set(self.insert_skips.get() + 1);
-            return result;
-        }
 
         let existing = cache.get(key);
         let entry = match existing {
@@ -525,10 +865,12 @@ impl Position {
                 },
             },
         };
-        self.inserts.set(self.inserts.get() + 1);
-        let bucket = remaining.min(HORIZON_BUCKETS - 1);
-        self.horizon_inserts[bucket].set(self.horizon_inserts[bucket].get() + 1);
-        cache.insert(key, entry, remaining);
+        if !self.aborted.get() {
+            self.inserts.set(self.inserts.get() + 1);
+            let bucket = remaining.min(HORIZON_BUCKETS - 1);
+            self.horizon_inserts[bucket].set(self.horizon_inserts[bucket].get() + 1);
+            cache.insert(key, entry, remaining);
+        }
         result
     }
 
@@ -538,8 +880,27 @@ impl Position {
     /// This is the number to compare against `bm #N`: it equals `2 * N - 1`
     /// for a correct `bm #N`. No lines are enumerated.
     pub fn mate_distance(&self) -> Option<usize> {
-        let mut cache = self.memo_for();
-        self.distance_with(&mut cache)
+        let cache = self.memo_for();
+        self.distance_with(&cache)
+    }
+
+    /// Like [`mate_distance`] but searches using `cache` instead of allocating
+    /// a fresh one. Reusing a cache across positions is sound: entries are
+    /// proven facts keyed by Zobrist hash and remain valid for any board that
+    /// reaches the same position.
+    pub fn mate_distance_cached(&self, cache: &PositionCache) -> Option<usize> {
+        self.distance_with(&cache.0)
+    }
+
+    /// Like [`check_line`] but uses `cache` instead of allocating a fresh one.
+    pub fn check_line_cached(
+        &self,
+        moves: &[Move],
+        cache: &PositionCache,
+    ) -> (Option<usize>, bool) {
+        let distance = self.distance_with(&cache.0);
+        let ok = self.verify_line_with(moves, &cache.0);
+        (distance, ok)
     }
 
     /// Returns the forced-mate distance in plies, reporting progress via the
@@ -554,8 +915,8 @@ impl Position {
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<usize> {
-        let mut cache = self.memo_for();
-        self.search_distance_with_progress(&mut cache, Some(&mut on_progress))
+        let cache = self.memo_for();
+        self.search_distance_with_progress(&cache, Some(&mut on_progress))
     }
 
     /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
@@ -570,7 +931,7 @@ impl Position {
     /// because the memo holds only exact distances, which are horizon-
     /// independent: a value proven at a shallower horizon is valid at a deeper
     /// one.
-    pub(crate) fn search_distance(&self, cache: &mut Memo) -> Option<usize> {
+    pub(crate) fn search_distance(&self, cache: &Memo) -> Option<usize> {
         self.search_distance_with_progress(cache, None)
     }
 
@@ -584,7 +945,7 @@ impl Position {
     /// value, so no events are emitted for depths beyond the mate distance.
     fn search_distance_with_progress(
         &self,
-        cache: &mut Memo,
+        cache: &Memo,
         mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
     ) -> Option<usize> {
         for d in (1..=self.max_ply).step_by(2) {
@@ -595,6 +956,9 @@ impl Position {
                 });
             }
             let start = Instant::now();
+            if self.profile_root {
+                self.root_profile.borrow_mut().clear();
+            }
             let result = self.eval_node(&self.board, true, d, cache, 0);
             let live = cache.len() as u64;
             if live > self.peak_entries.get() {
@@ -610,6 +974,9 @@ impl Position {
             }
             if let Some(v) = result {
                 return Some(v);
+            }
+            if self.aborted.get() {
+                break;
             }
         }
         None
@@ -628,19 +995,88 @@ impl Position {
     /// distance at all is taken. The line ends when the distance reaches 0,
     /// which is checkmate.
     pub fn principal_variation(&self) -> Option<Vec<Move>> {
-        let mut cache = self.memo_for();
-        let root_distance = self.search_distance(&mut cache)?;
+        self.principal_variation_impl(None)
+    }
+
+    /// As [`Position::principal_variation`], reporting each completed depth.
+    ///
+    /// The callback lets a caller emit progress during the search — a UCI
+    /// `go infinite` is useless to a GUI without per-depth `info` lines.
+    pub fn principal_variation_with_progress(
+        &self,
+        mut on_progress: impl FnMut(ProgressEvent),
+    ) -> Option<Vec<Move>> {
+        self.principal_variation_impl(Some(&mut on_progress))
+    }
+
+    fn principal_variation_impl(
+        &self,
+        mut on_progress: Option<&mut dyn FnMut(ProgressEvent)>,
+    ) -> Option<Vec<Move>> {
+        let cache = self.memo_for();
+        let root_distance = match on_progress.as_mut() {
+            Some(cb) => self.search_distance_with_progress(&cache, Some(cb)),
+            None => self.search_distance_with_progress(&cache, None),
+        };
+        let root_distance = root_distance?;
+        self.walk_pv(&cache, &self.board, root_distance, true)
+    }
+
+    /// The principal variation beginning with `first`, or `None` if that move
+    /// does not achieve the position's minimum mate distance.
+    ///
+    /// Used for UCI `MultiPV`: every optimal root move needs its own line, and
+    /// they all carry the same score, because every move listed is equally
+    /// optimal. Each call performs its own search so that the public API does
+    /// not expose the crate-private memo type; the cost is one search per
+    /// root move rather than sharing a warm cache, which is acceptable because
+    /// `MultiPV` applies to a handful of optimal moves on a position where a
+    /// mate has already been found quickly.
+    pub fn principal_variation_from(&self, first: Move) -> Option<Vec<Move>> {
+        let cache = self.memo_for();
+        let root_distance = self.search_distance_with_progress(&cache, None)?;
+        let mut child = self.board.clone();
+        child.play_unchecked(first);
+        if self.forced && child.checkers().is_empty() {
+            return None;
+        }
+        let memoised = cache
+            .get(child.hash())
+            .and_then(|entry| entry.exact)
+            .map(|exact| exact as usize);
+        let value = match memoised {
+            Some(v) => Some(v),
+            None => self.eval_node(&child, false, root_distance - 1, &cache, UNTRACKED_PLY),
+        };
+        if value != Some(root_distance - 1) {
+            return None;
+        }
+        let mut line = vec![first];
+        let rest = self.walk_pv(&cache, &child, root_distance - 1, false)?;
+        line.extend(rest);
+        Some(line)
+    }
+
+    fn walk_pv(
+        &self,
+        cache: &Memo,
+        start_board: &Board,
+        start_distance: usize,
+        start_is_alpha: bool,
+    ) -> Option<Vec<Move>> {
         let mut line = Vec::new();
-        let mut board = self.board.clone();
-        let mut distance = root_distance;
-        let mut is_alpha = true;
+        let mut board = start_board.clone();
+        let mut distance = start_distance;
+        let mut is_alpha = start_is_alpha;
         while distance > 0 {
             let mut chosen: Option<(Move, Board, usize)> = None;
             if is_alpha && self.forced {
                 let masks = check_masks(&board);
                 board.generate_moves_for(masks.sources, |moves| {
                     for mv in moves {
-                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                        let Some((mv, child, value)) =
+                            self.pv_child(mv, &board, is_alpha, distance, cache)
+                        else {
                             continue;
                         };
                         chosen = Some((mv, child, value));
@@ -652,7 +1088,9 @@ impl Position {
                     board.generate_moves_for(!masks.sources, |mut moves| {
                         moves.to &= masks.dests;
                         for mv in moves {
-                            let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                            let Some((mv, child, value)) =
+                                self.pv_child(mv, &board, is_alpha, distance, cache)
+                            else {
                                 continue;
                             };
                             chosen = Some((mv, child, value));
@@ -664,7 +1102,9 @@ impl Position {
             } else {
                 board.generate_moves(|moves| {
                     for mv in moves {
-                        let Some((mv, child, value)) = self.pv_child(mv, &board, is_alpha, distance, &mut cache) else {
+                        let Some((mv, child, value)) =
+                            self.pv_child(mv, &board, is_alpha, distance, cache)
+                        else {
                             continue;
                         };
                         if is_alpha {
@@ -682,7 +1122,8 @@ impl Position {
                     false
                 });
             }
-            let (mv, child, value) = chosen.expect("a node with a distance always has a following child");
+            let (mv, child, value) =
+                chosen.expect("a node with a distance always has a following child");
             line.push(mv);
             board = child;
             distance = value;
@@ -701,7 +1142,7 @@ impl Position {
         board: &Board,
         is_alpha: bool,
         distance: usize,
-        cache: &mut Memo,
+        cache: &Memo,
     ) -> Option<(Move, Board, usize)> {
         let mut child = board.clone();
         child.play_unchecked(mv);
@@ -744,56 +1185,88 @@ impl Position {
     /// [`Position::mate_distance_with_progress`]. The result is identical to
     /// [`Position::best_moves`]; sharing one memo between the search and the
     /// root expansion is what keeps the second phase to a single ply of work.
+    ///
+    /// When `threads > 1` (set via [`Position::with_threads`]), the second
+    /// phase (re-evaluating each root move at the proven distance) runs in
+    /// parallel using Rayon work-stealing. The first phase (iterative deepening
+    /// to find the distance) is always sequential. Node counts at `threads > 1`
+    /// are not reproducible; use `threads = 1` for regression measurement.
     pub fn best_moves_with_progress(
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<(usize, Vec<Move>)> {
-        let mut cache = self.memo_for();
-        let root_distance =
-            self.search_distance_with_progress(&mut cache, Some(&mut on_progress))?;
-        let mut best = Vec::new();
-        let mut evaluate_root = |mv: Move, cache: &mut FixedTable| {
-            let mut child = self.board.clone();
-            child.play_unchecked(mv);
-            if self.forced && child.checkers().is_empty() {
-                return;
-            }
-            let memoised = cache
-                .get(child.hash())
-                .and_then(|entry| entry.exact)
-                .map(|exact| exact as usize);
-            let value = match memoised {
-                Some(v) => Some(v),
-                None => self.eval_node(&child, false, root_distance - 1, cache, UNTRACKED_PLY),
-            };
-            if value == Some(root_distance - 1) {
-                best.push(mv);
-            }
-        };
+        let cache = Arc::new(self.memo_for());
+        let root_distance = self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
+
+        let mut work: Vec<(Move, Self)> = Vec::new();
         if self.forced {
             let masks = check_masks(&self.board);
             self.board.generate_moves_for(masks.sources, |moves| {
                 for mv in moves {
-                    evaluate_root(mv, &mut cache);
+                    work.push((mv, self.worker_clone()));
                 }
                 false
             });
             self.board.generate_moves_for(!masks.sources, |mut moves| {
                 moves.to &= masks.dests;
                 for mv in moves {
-                    evaluate_root(mv, &mut cache);
+                    work.push((mv, self.worker_clone()));
                 }
                 false
             });
         } else {
             self.board.generate_moves(|moves| {
                 for mv in moves {
-                    evaluate_root(mv, &mut cache);
+                    work.push((mv, self.worker_clone()));
                 }
                 false
             });
         }
+
+        let results: Vec<(Move, bool, Self)> = if self.threads <= 1 {
+            work.into_iter()
+                .map(|(mv, worker)| {
+                    let optimal = worker.evaluate_root_move(mv, root_distance, &cache);
+                    (mv, optimal, worker)
+                })
+                .collect()
+        } else {
+            use rayon::prelude::*;
+            work.into_par_iter()
+                .map(|(mv, worker)| {
+                    let optimal = worker.evaluate_root_move(mv, root_distance, &cache);
+                    (mv, optimal, worker)
+                })
+                .collect()
+        };
+
+        let mut best = Vec::new();
+        for (mv, optimal, worker) in results {
+            if optimal {
+                best.push(mv);
+            }
+            self.absorb_stats(&worker);
+        }
         Some((root_distance, best))
+    }
+
+    /// Returns whether `mv` from the root achieves `root_distance - 1` at the
+    /// defender node after playing it. Used to identify all optimal root moves.
+    fn evaluate_root_move(&self, mv: Move, root_distance: usize, cache: &FixedTable) -> bool {
+        let mut child = self.board.clone();
+        child.play_unchecked(mv);
+        if self.forced && child.checkers().is_empty() {
+            return false;
+        }
+        let memoised = cache
+            .get(child.hash())
+            .and_then(|entry| entry.exact)
+            .map(|exact| exact as usize);
+        let value = match memoised {
+            Some(v) => Some(v),
+            None => self.eval_node(&child, false, root_distance - 1, cache, UNTRACKED_PLY),
+        };
+        value == Some(root_distance - 1)
     }
 }
 
@@ -824,6 +1297,176 @@ fn read_vm_hwm_kb() -> Option<usize> {
     None
 }
 
+/// Counts pseudo-legal move destinations for each attacker piece.
+///
+/// Returns the type of piece that gives a **direct** check if `mv` is played,
+/// or `None` if the move does not give a direct check to `att_king`.
+///
+/// Only direct checks are detected (the moving piece attacks the king from
+/// its destination).  Discovery checks are deferred to a later sort term.
+fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> Option<Piece> {
+    let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
+    let piece = mv.promotion.or_else(|| board.piece_on(mv.from))?;
+    let checks = match piece {
+        Piece::Knight => get_knight_moves(att_king).has(mv.to),
+        Piece::Bishop => get_bishop_moves(att_king, occ_after).has(mv.to),
+        Piece::Rook => get_rook_moves(att_king, occ_after).has(mv.to),
+        Piece::Queen => {
+            (get_bishop_moves(att_king, occ_after) | get_rook_moves(att_king, occ_after)).has(mv.to)
+        }
+        Piece::Pawn => get_pawn_attacks(att_king, att).has(mv.to),
+        Piece::King => false,
+    };
+    if checks {
+        Some(piece)
+    } else {
+        None
+    }
+}
+
+/// The squares from which each piece type would check the attacking king,
+/// computed once per defender node.
+///
+/// Grouped into named fields rather than passed as five positional `BitBoard`
+/// arguments: transposing two of those at the call site would compile, and
+/// because these values only affect move ordering, no test would fail. The
+/// symptom would be a node-count drift indistinguishable from noise.
+struct CheckSources {
+    knight: BitBoard,
+    bishop: BitBoard,
+    rook: BitBoard,
+    queen: BitBoard,
+    pawn: BitBoard,
+}
+
+/// Returns whether a non-checking defender move lands on a square from which
+/// that piece could check the attacking king on its next move.
+///
+/// This is an ordering heuristic only, so approximation is safe. The occupancy
+/// consulted is the pre-move occupancy.
+fn sets_up_check(mv: Move, board: &Board, occ: BitBoard, sources: &CheckSources) -> bool {
+    match board.piece_on(mv.from) {
+        Some(Piece::Knight) => !(get_knight_moves(mv.to) & sources.knight).is_empty(),
+        Some(Piece::Bishop) => !(get_bishop_moves(mv.to, occ) & sources.bishop).is_empty(),
+        Some(Piece::Rook) => !(get_rook_moves(mv.to, occ) & sources.rook).is_empty(),
+        Some(Piece::Queen) => !((get_bishop_moves(mv.to, occ) | get_rook_moves(mv.to, occ))
+            & sources.queen)
+            .is_empty(),
+        Some(Piece::Pawn) if mv.promotion.is_none() => {
+            let def = board.side_to_move();
+            let r = mv.to.rank() as usize;
+            let f = mv.to.file();
+            let (fwd_r, start_r, last_r) = if def == Color::White {
+                (r.checked_add(1), 1usize, 7usize)
+            } else {
+                (r.checked_sub(1), 6usize, 0usize)
+            };
+            let mut found = false;
+            if let Some(fr) = fwd_r {
+                if fr < 8 && fr != last_r {
+                    let single = Square::new(f, Rank::index(fr));
+                    if !occ.has(single) {
+                        found = sources.pawn.has(single);
+                        if r == start_r {
+                            let dfr = if def == Color::White {
+                                fr + 1
+                            } else {
+                                fr.wrapping_sub(1)
+                            };
+                            if dfr < 8 {
+                                let double = Square::new(f, Rank::index(dfr));
+                                found = found || (!occ.has(double) && sources.pawn.has(double));
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => false,
+    }
+}
+
+/// Returns `(total, per_square)` where `per_square[sq as usize]` is the
+/// count for the piece at `sq`. Pieces at empty squares return 0. The count
+/// is used by the weighted defender sort to order captures by the mobility
+/// of the piece being removed: capturing a high-mobility piece eliminates
+/// more of the attacker's future options than capturing a low-mobility one.
+///
+/// Pins and king safety are ignored; pseudo-legal counts are good enough for
+/// ordering and avoid the full legal-move-generation overhead.
+fn att_move_counts(board: &Board, att: Color) -> (u32, [u16; 64]) {
+    let occ = board.occupied();
+    let not_att = !board.colors(att);
+    let def = !att;
+    let mut counts = [0u16; 64];
+    let mut total = 0u32;
+    for sq in board.colors(att) {
+        let n = match board.piece_on(sq) {
+            Some(Piece::Knight) => (get_knight_moves(sq) & not_att).len(),
+            Some(Piece::Bishop) => (get_bishop_moves(sq, occ) & not_att).len(),
+            Some(Piece::Rook) => (get_rook_moves(sq, occ) & not_att).len(),
+            Some(Piece::Queen) => {
+                ((get_rook_moves(sq, occ) | get_bishop_moves(sq, occ)) & not_att).len()
+            }
+            Some(Piece::King) => (get_king_moves(sq) & not_att).len(),
+            Some(Piece::Pawn) => {
+                let caps = (get_pawn_attacks(sq, att) & board.colors(def)).len();
+                let r = sq.rank() as usize;
+                let f = sq.file();
+                let (fwd_r, start_r) = if att == Color::White {
+                    (r.checked_add(1), 1usize)
+                } else {
+                    (r.checked_sub(1), 6usize)
+                };
+                let fwd_steps = fwd_r.map_or(0u32, |fr| {
+                    if fr >= 8 {
+                        return 0;
+                    }
+                    let fwd_sq = Square::new(f, Rank::index(fr));
+                    if occ.has(fwd_sq) {
+                        return 0;
+                    }
+                    let double = r == start_r && {
+                        let dfr = if att == Color::White { fr + 1 } else { fr - 1 };
+                        dfr < 8 && !occ.has(Square::new(f, Rank::index(dfr)))
+                    };
+                    1 + double as u32
+                });
+                caps + fwd_steps
+            }
+            None => 0,
+        };
+        counts[sq as usize] = n as u16;
+        total += n;
+    }
+    (total, counts)
+}
+
+/// A reusable search memo for a single worker thread.
+///
+/// Obtain one via [`Position::new_cache`] and pass it to
+/// [`Position::mate_distance_cached`] or [`Position::check_line_cached`].
+/// A single `PositionCache` may be reused across many positions: entries are
+/// proven facts (exact mate distance, or proven-no-mate-within-N bounds) keyed
+/// by Zobrist hash, so a hit from an earlier position is still valid for any
+/// later position that reaches the same board.
+pub struct PositionCache(FixedTable);
+
+impl Position {
+    /// Allocates a fresh cache sized according to this position's `--memo-mb`
+    /// setting. Pass the result to [`mate_distance_cached`] or
+    /// [`check_line_cached`] and reuse it across positions on the same thread.
+    ///
+    /// Note on memory: with N concurrent workers each holding a cache, the
+    /// address-space reservation is `N * memo_mb`. Because [`zeroed_slots`]
+    /// uses `alloc_zeroed` + `MADV_HUGEPAGE`, resident memory only tracks pages
+    /// actually touched — far less than the full reservation.
+    pub fn new_cache(&self) -> PositionCache {
+        PositionCache(self.memo_for())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,16 +1489,6 @@ mod tests {
     fn mate_distance_is_none_below_true_distance() {
         let p = Position::new(MATE_IN_2_FEN.to_string(), 1);
         assert_eq!(p.mate_distance(), None);
-    }
-
-    /// Omitting shallow inserts must not change the answer: the skipped nodes
-    /// are re-searched on the next miss, and the distance is still exact.
-    #[test]
-    fn min_cache_horizon_skips_inserts_without_changing_distance() {
-        let p = Position::new(MATE_IN_2_FEN.to_string(), 3).with_min_cache_horizon(3);
-        assert_eq!(p.mate_distance(), Some(3));
-        assert!(p.insert_skips.get() > 0);
-        assert!(p.inserts.get() < p.misses.get());
     }
 
     #[test]
@@ -1046,7 +1679,11 @@ mod tests {
         for mv in &moves {
             let mut child = p.board.clone();
             child.play_unchecked(*mv);
-            assert!(!child.checkers().is_empty(), "root move {} is not a check", mv);
+            assert!(
+                !child.checkers().is_empty(),
+                "root move {} is not a check",
+                mv
+            );
         }
     }
 
@@ -1101,5 +1738,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A budget of zero stops the search almost immediately, and the result must
+    /// be reported as truncated rather than as an absence of mate.
+    #[test]
+    fn an_expired_budget_truncates_rather_than_claiming_no_mate() {
+        let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
+        let p = Position::new(fen.to_string(), 13).with_time_budget(Duration::from_millis(1));
+        let _ = p.mate_distance();
+        assert!(
+            p.was_truncated(),
+            "a 1 ms budget on a 9 s search must truncate"
+        );
+    }
+
+    /// The mechanism must be completely inert when no budget and no flag are set.
+    #[test]
+    fn an_unbudgeted_search_is_never_truncated() {
+        let fen = "5K1k/7p/3N4/8/8/8/8/8 w - - 0 1";
+        let p = Position::new(fen.to_string(), 1);
+        assert_eq!(p.mate_distance(), Some(1));
+        assert!(!p.was_truncated());
+    }
+
+    /// An external flag cleared before the search starts stops it at the root.
+    #[test]
+    fn a_cleared_flag_stops_the_search_immediately() {
+        let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
+        let flag = Arc::new(AtomicBool::new(false));
+        let p = Position::new(fen.to_string(), 13).with_stop_flag(flag);
+        assert_eq!(p.mate_distance(), None);
+        assert!(p.was_truncated());
+    }
+
+    /// THE IMPORTANT ONE. A truncated search must not leave false facts behind.
+    /// A separate, unbudgeted `Position` on the same FEN must reach the same
+    /// answer it would have reached with no truncated run having happened.
+    ///
+    /// The memo is per-search today, so this test cannot observe cross-Position
+    /// poisoning; it is the shape of the assertion that matters — it will
+    /// strengthen automatically once tables are shared.
+    #[test]
+    fn truncation_does_not_poison_a_later_search() {
+        let fen = "8/4k3/7R/R7/8/8/8/K7 w - - 0 1";
+        let truncated = Position::new(fen.to_string(), 5).with_time_budget(Duration::from_nanos(1));
+        let _ = truncated.mate_distance();
+        let clean = Position::new(fen.to_string(), 5);
+        assert_eq!(clean.mate_distance(), Some(3), "mate in 2 is 3 plies");
+    }
+
+    #[test]
+    fn principal_variation_with_progress_matches_the_plain_form() {
+        let fen = "8/4k3/8/6K1/3Q4/8/8/8 w - - 0 1";
+        let plain = Position::new(fen.to_string(), 7).principal_variation();
+        let mut depths = Vec::new();
+        let reported = Position::new(fen.to_string(), 7).principal_variation_with_progress(|e| {
+            if let ProgressEvent::DepthFinished { depth, .. } = e {
+                depths.push(depth);
+            }
+        });
+        assert_eq!(plain, reported, "the two forms must return the same line");
+        assert!(!depths.is_empty(), "at least one depth should be reported");
+    }
+
+    /// A ply above 127 must panic immediately rather than silently truncating
+    /// a proven mate distance in the transposition table's 7-bit field.
+    #[test]
+    #[should_panic(expected = "exceeds MAX_TABLE_PLY")]
+    fn max_ply_above_127_panics() {
+        Position::new(MATE_IN_2_FEN.to_string(), 129);
+    }
+
+    /// Regression canary for defender-side ordering and pruning.
+    ///
+    /// A mature specialist solver once shipped a bug that lost this mate, so it
+    /// is a known-tricky position for exactly the kind of heuristics we add at
+    /// defender nodes. The mate is `Qxd1+`; no ordering or pruning may lose it.
+    #[test]
+    fn defender_heuristic_canary_known_tricky_mate() {
+        let p = Position::new("8/8/8/8/8/8/4KP2/R1Qn3k w - - 0 1".to_string(), 3);
+        assert_eq!(
+            p.mate_distance(),
+            Some(3),
+            "known-tricky mate must be found"
+        );
     }
 }

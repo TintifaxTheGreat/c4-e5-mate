@@ -1,6 +1,6 @@
 [package]
 name = "c4-e5-mate"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Eugen Lindorfer"]
 edition = "2021"
 description = "A chess mate finder built on cozy-chess that enumerates every forced-mate line available to the side to move within a ply horizon."
@@ -12,7 +12,8 @@ categories = ["games"]
 
 [dependencies]
 cozy-chess = "0.3"
-# rayon = "1.8"
+rayon = "1.8"
+libc = "0.2"
 log = { version = "0.4", features = ["release_max_level_off"] }
 simple-logging = "2.0"
 
@@ -20,11 +21,11 @@ simple-logging = "2.0"
 test-case = "3.0.0"
 ctor = "1.0"
 
-# The search is compute-bound and cozy-chess is mostly inlined bitboard accessors,
-# so at opt-level = 0 the test suite runs ~30x slower (~269 s vs ~9 s).
 [profile.dev]
 opt-level = 1
 
 [profile.release]
 strip = true
 panic = "abort"
+lto = "fat"
+codegen-units = 1

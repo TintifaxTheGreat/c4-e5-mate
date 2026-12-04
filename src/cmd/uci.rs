@@ -1,12 +1,155 @@
-use c4_e5_mate::mate_finder::constants::DEFAULT_MAX_PLY;
+use c4_e5_mate::mate_finder::constants::{DEFAULT_MAX_PLY, MAX_TABLE_PLY};
 use c4_e5_mate::mate_finder::fen::normalise;
-use c4_e5_mate::mate_finder::position::Position;
-use cozy_chess::{util, Board};
+use c4_e5_mate::mate_finder::position::{Position, ProgressEvent};
+use cozy_chess::{util, Board, Move};
 use log::{error, info};
 use std::{
     io::stdin,
     str::{FromStr, SplitWhitespace},
+    sync::atomic::{AtomicBool, Ordering},
+    sync::Arc,
+    time::Instant,
 };
+
+/// Stands in for "no depth limit" when a search is bounded by time instead.
+/// Equal to `MAX_TABLE_PLY` (127), which is odd (required by `Position::new`),
+/// unreachable in practice (a mate in 64 is far beyond any game position), and
+/// is the maximum ply the transposition table can store (7-bit horizon field).
+const UCI_TIME_BOUNDED_PLY: usize = MAX_TABLE_PLY;
+
+/// A bare `go` should strictly search until `stop`, which cannot be honoured
+/// while the loop is synchronous, so a default budget is applied instead —
+/// hanging a GUI being the worse failure.
+const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
+
+/// Minimum transposition table size in megabytes accepted from a GUI.
+const HASH_MIN_MB: usize = 1;
+
+/// Maximum transposition table size in megabytes accepted from a GUI.
+const HASH_MAX_MB: usize = 1024;
+
+/// Maximum number of principal variations accepted from a GUI.
+const MULTIPV_MAX: usize = 218;
+
+/// Maximum thread count declared to a GUI.
+///
+/// A machine-dependent maximum makes a GUI config file non-portable, and a GUI
+/// may send a stored value before reading the declared range. A fixed 1024 is
+/// the conventional declaration; oversubscription is the caller's choice, so no
+/// extra clamp against the core count is applied.
+const THREADS_MAX: usize = 1024;
+
+/// The limits parsed from a `go` command.
+struct GoLimits {
+    mate_ply: Option<usize>,
+    depth_ply: Option<usize>,
+    movetime_ms: Option<u64>,
+    infinite: bool,
+}
+
+/// Parses the arguments of a `go` command.
+///
+/// `mate N` sets the horizon to `2N - 1`; `mate 0` and values whose doubled form
+/// is unrepresentable are rejected. `depth N` rounds an even `N` down to the
+/// nearest odd value, minimum 1, and emits an `info string` about the rounding;
+/// odd values pass through untouched. `movetime` and `infinite` are recognised.
+/// `wtime`, `btime`, `winc`, `binc`, `movestogo`, `nodes`, `searchmoves` and
+/// `ponder` are consumed and ignored.
+fn parse_go(mut args: SplitWhitespace) -> GoLimits {
+    let mut mate_ply: Option<usize> = None;
+    let mut depth_ply: Option<usize> = None;
+    let mut movetime_ms: Option<u64> = None;
+    let mut infinite = false;
+
+    while let Some(cmd) = args.next() {
+        match cmd {
+            "mate" => {
+                let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
+                if let Some(ply) = n
+                    .and_then(|n| n.checked_mul(2))
+                    .and_then(|x| x.checked_sub(1))
+                {
+                    mate_ply = Some(ply);
+                } else {
+                    error!("Invalid mate value");
+                }
+            }
+            "depth" => {
+                let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
+                if let Some(n) = n {
+                    let odd = if n % 2 == 0 {
+                        n.saturating_sub(1).max(1)
+                    } else {
+                        n
+                    };
+                    if odd != n {
+                        write_uci_line(&format!(
+                            "info string depth {n} rounded down to {odd}; the search ends on the mating side's move"
+                        ));
+                    }
+                    depth_ply = Some(odd);
+                } else {
+                    error!("Invalid depth value");
+                }
+            }
+            "movetime" => {
+                movetime_ms = args.next().and_then(|s| s.parse::<u64>().ok());
+                if movetime_ms.is_none() {
+                    error!("Invalid movetime value");
+                }
+            }
+            "infinite" => {
+                infinite = true;
+            }
+            "wtime" | "btime" | "winc" | "binc" | "movestogo" | "nodes" | "searchmoves"
+            | "ponder" => {
+                args.next();
+            }
+            _ => break,
+        }
+    }
+
+    GoLimits {
+        mate_ply,
+        depth_ply,
+        movetime_ms,
+        infinite,
+    }
+}
+
+/// Parses the arguments of a `setoption` command.
+///
+/// Returns `(name, value)`. The name is every token after the literal `name` up
+/// to the first literal `value`, joined with single spaces, so multi-word names
+/// such as `Clear Hash` survive. The value is every token after `value`, joined
+/// with single spaces; no `value` token, or nothing after it, yields `None`.
+/// Returns `None` if `name` is absent or has no tokens after it.
+fn parse_setoption(mut args: SplitWhitespace) -> Option<(String, Option<String>)> {
+    if args.next()? != "name" {
+        return None;
+    }
+    let mut name_tokens: Vec<&str> = Vec::new();
+    let mut value_tokens: Vec<&str> = Vec::new();
+    let mut in_value = false;
+    for token in args {
+        if in_value {
+            value_tokens.push(token);
+        } else if token == "value" {
+            in_value = true;
+        } else {
+            name_tokens.push(token);
+        }
+    }
+    if name_tokens.is_empty() {
+        return None;
+    }
+    let value = if value_tokens.is_empty() {
+        None
+    } else {
+        Some(value_tokens.join(" "))
+    };
+    Some((name_tokens.join(" "), value))
+}
 
 /// A UCI interface for a chess GUI.
 ///
@@ -15,6 +158,24 @@ use std::{
 pub struct Uci {
     board: Board,
     max_ply: usize,
+    budget_ms: Option<u64>,
+    /// Transposition table size in megabytes, from `setoption name Hash`.
+    /// `None` uses the automatic default; see `default_memo_mb()`.
+    hash_mb: Option<usize>,
+    /// Number of lines to report per search, from `setoption name MultiPV`.
+    /// `1` is the default and produces a single principal variation.
+    multipv: usize,
+    /// Number of threads for root-move evaluation, from `setoption name Threads`.
+    /// Default 1 is the canonical deterministic mode.
+    threads: usize,
+    /// The running search, if any. The thread owns output and prints its own
+    /// `bestmove`; the main loop only clears the flag and joins.
+    search: Option<RunningSearch>,
+}
+
+struct RunningSearch {
+    stop: Arc<AtomicBool>,
+    join: std::thread::JoinHandle<()>,
 }
 
 impl Uci {
@@ -23,14 +184,29 @@ impl Uci {
         Self {
             board: Board::default(),
             max_ply: DEFAULT_MAX_PLY,
+            budget_ms: None,
+            hash_mb: None,
+            multipv: 1,
+            threads: 1,
+            search: None,
         }
     }
 
     /// Main execution loop.
+    ///
+    /// EOF means the GUI is gone, and a busy loop on a stream that can never
+    /// produce another line is the worst possible response. A read error is
+    /// treated the same way: stop any running search and return.
     pub fn execute(&mut self) {
         loop {
             let mut input = String::new();
-            stdin().read_line(&mut input).unwrap();
+            match stdin().read_line(&mut input) {
+                Ok(0) | Err(_) => {
+                    self.stop();
+                    return;
+                }
+                Ok(_) => {}
+            }
             let mut input_bak = input.clone();
             input_bak.pop();
             let input_bak_str = input_bak.as_str();
@@ -47,14 +223,14 @@ impl Uci {
                             self.send_uci_ok();
                         }
                         "isready" => self.send_ready_ok(),
+                        "setoption" => self.setoption(args),
                         "position" => self.position(args),
                         "go" => self.go(args),
-                        "stop" => {
-                            self.send_string(
-                                "info string search is not interruptible; it runs to completion",
-                            );
+                        "stop" => self.stop(),
+                        "quit" => {
+                            self.stop();
+                            return;
                         }
-                        "quit" => return,
                         _ => continue,
                     }
                 }
@@ -72,8 +248,10 @@ impl Uci {
                 }
                 "fen" => {
                     let mut fields = Vec::new();
+                    let mut saw_moves = false;
                     for s in args.by_ref() {
                         if s == "moves" {
+                            saw_moves = true;
                             break;
                         }
                         fields.push(s);
@@ -93,20 +271,13 @@ impl Uci {
                             return;
                         }
                     }
+                    if saw_moves {
+                        self.play_moves(&mut args);
+                        return;
+                    }
                 }
                 "moves" => {
-                    for move_str in args.by_ref() {
-                        match util::parse_uci_move(&self.board, move_str) {
-                            Ok(m) => {
-                                info!("Move: {move_str}");
-                                self.board.play_unchecked(m);
-                            }
-                            Err(_) => {
-                                error!("Illegal move: {move_str}");
-                                return;
-                            }
-                        }
-                    }
+                    self.play_moves(&mut args);
                     return;
                 }
                 _ => break,
@@ -114,92 +285,202 @@ impl Uci {
         }
     }
 
-    /// UCI `go` command.
-    fn go(&mut self, mut args: SplitWhitespace) {
-        let mut mate_ply: Option<usize> = None;
-        let mut depth_ply: Option<usize> = None;
-
-        while let Some(cmd) = args.next() {
-            match cmd {
-                "mate" => {
-                    let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
-                    if let Some(n) = n {
-                        mate_ply = Some(2 * n - 1);
-                    } else {
-                        error!("Invalid mate value");
-                    }
+    /// Plays the remaining arguments as UCI moves on the current board.
+    ///
+    /// An illegal move is rejected without applying any later moves: the
+    /// position is left as it was before the illegal move, not advanced past it.
+    fn play_moves(&mut self, args: &mut SplitWhitespace) {
+        for move_str in args.by_ref() {
+            match util::parse_uci_move(&self.board, move_str) {
+                Ok(m) => {
+                    info!("Move: {move_str}");
+                    self.board.play_unchecked(m);
                 }
-                "depth" => {
-                    let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
-                    if let Some(n) = n {
-                        if n % 2 == 0 {
-                            self.send_string(&format!(
-                                "info string depth {n} must be odd; ignoring"
-                            ));
-                        } else {
-                            depth_ply = Some(n);
-                        }
-                    } else {
-                        error!("Invalid depth value");
-                    }
+                Err(_) => {
+                    error!("Illegal move: {move_str}");
+                    return;
                 }
-                "wtime" | "btime" | "winc" | "binc" | "movestogo" | "movetime" | "nodes"
-                | "searchmoves" | "ponder" => {
-                    args.next();
-                }
-                _ => break,
             }
         }
-
-        let ply = mate_ply.or(depth_ply).unwrap_or(DEFAULT_MAX_PLY);
-        self.max_ply = ply;
-        self.search();
     }
 
-    /// Runs the mate search on the current board and reports the result.
-    fn search(&self) {
-        let fen = self.board.to_string();
-        let position = Position::new(fen, self.max_ply);
+    /// UCI `go` command.
+    fn go(&mut self, args: SplitWhitespace) {
+        self.stop();
 
-        match position.principal_variation() {
-            Some(pv) => {
-                let plies = pv.len();
-                let mate_n = plies.div_ceil(2);
-                let mut moves_str = String::new();
-                let mut board = self.board.clone();
-                for m in &pv {
-                    let uci = format!("{}", util::display_uci_move(&board, *m));
-                    if !moves_str.is_empty() {
-                        moves_str.push(' ');
+        let GoLimits {
+            mate_ply,
+            depth_ply,
+            movetime_ms,
+            infinite,
+        } = parse_go(args);
+
+        let (ply, budget_ms) = if infinite {
+            (UCI_TIME_BOUNDED_PLY, None)
+        } else {
+            match (mate_ply.or(depth_ply), movetime_ms) {
+                (Some(ply), budget) => (ply, budget),
+                (None, Some(ms)) => (UCI_TIME_BOUNDED_PLY, Some(ms)),
+                (None, None) => (UCI_TIME_BOUNDED_PLY, Some(UCI_DEFAULT_MOVETIME_MS)),
+            }
+        };
+        let ply = if ply > MAX_TABLE_PLY {
+            write_uci_line(&format!(
+                "info string go ply {} exceeds the 7-bit table limit; clamped to {}",
+                ply, MAX_TABLE_PLY
+            ));
+            MAX_TABLE_PLY
+        } else {
+            ply
+        };
+        self.max_ply = ply;
+        self.budget_ms = budget_ms;
+        self.start_search();
+    }
+
+    /// Spawns the search on its own thread so `stop` can be read while it runs.
+    fn start_search(&mut self) {
+        let fen = self.board.to_string();
+        let board = self.board.clone();
+        let max_ply = self.max_ply;
+        let budget_ms = self.budget_ms;
+        let multipv = self.multipv;
+
+        let threads = self.threads;
+        let stop = Arc::new(AtomicBool::new(true));
+        let mut position = Position::new(fen, max_ply).with_stop_flag(Arc::clone(&stop));
+        if let Some(mb) = self.hash_mb {
+            position = position.with_memo_mb(mb);
+        }
+        if let Some(ms) = budget_ms {
+            position = position.with_time_budget(std::time::Duration::from_millis(ms));
+        }
+        position = position.with_threads(threads);
+        let node_counter = Arc::clone(&position.node_counter());
+        let started = Instant::now();
+
+        let stop_clone = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let on_progress = |event: ProgressEvent| {
+                if let ProgressEvent::DepthFinished { depth, .. } = event {
+                    if !stop_clone.load(Ordering::Relaxed) {
+                        return;
                     }
-                    moves_str.push_str(&uci);
-                    board.play_unchecked(*m);
+                    let nodes = node_counter.load(Ordering::Relaxed);
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let nps = (nodes * 1000).checked_div(elapsed_ms).unwrap_or(0);
+                    write_uci_line(&format!(
+                        "info depth {depth} nodes {nodes} nps {nps} time {elapsed_ms}"
+                    ));
                 }
-                self.send_string(&format!(
-                    "info depth {plies} score mate {mate_n} pv {moves_str}"
-                ));
-                let first_uci = format!("{}", util::display_uci_move(&self.board, pv[0]));
-                self.send_string(&format!("bestmove {first_uci}"));
+            };
+
+            let result = if multipv > 1 {
+                position
+                    .best_moves_with_progress(on_progress)
+                    .map(|(distance, root_moves)| {
+                        let lines: Vec<Vec<Move>> = root_moves
+                            .iter()
+                            .filter_map(|&mv| position.principal_variation_from(mv))
+                            .collect();
+                        (distance, lines)
+                    })
+            } else {
+                position
+                    .principal_variation_with_progress(on_progress)
+                    .map(|pv| (pv.len(), vec![pv]))
+            };
+
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let nodes = node_counter.load(Ordering::Relaxed);
+            let nps = (nodes * 1000).checked_div(elapsed_ms).unwrap_or(0);
+
+            match result {
+                Some((distance, lines)) => {
+                    let mate_n = distance.div_ceil(2);
+                    let mut rendered: Vec<(String, Vec<Move>)> = lines
+                        .iter()
+                        .map(|pv| {
+                            let mut moves_str = String::new();
+                            let mut b = board.clone();
+                            for m in pv {
+                                let uci = format!("{}", util::display_uci_move(&b, *m));
+                                if !moves_str.is_empty() {
+                                    moves_str.push(' ');
+                                }
+                                moves_str.push_str(&uci);
+                                b.play_unchecked(*m);
+                            }
+                            (moves_str, pv.clone())
+                        })
+                        .collect();
+                    rendered.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (i, (moves_str, _)) in rendered.iter().enumerate() {
+                        if multipv > 1 {
+                            write_uci_line(&format!(
+                                "info depth {distance} multipv {} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}",
+                                i + 1
+                            ));
+                        } else {
+                            write_uci_line(&format!(
+                                "info depth {distance} score mate {mate_n} nodes {nodes} nps {nps} time {elapsed_ms} pv {moves_str}"
+                            ));
+                        }
+                    }
+                    if let Some((_, first_pv)) = rendered.first() {
+                        let first_uci = format!("{}", util::display_uci_move(&board, first_pv[0]));
+                        write_uci_line(&format!("bestmove {first_uci}"));
+                    } else {
+                        write_uci_line("bestmove 0000");
+                    }
+                }
+                None => {
+                    if position.was_truncated() {
+                        write_uci_line(&format!(
+                            "info string search truncated after {elapsed_ms} ms; no proof either way"
+                        ));
+                    } else {
+                        write_uci_line(&format!(
+                            "info string no forced mate within {max_ply} plies"
+                        ));
+                    }
+                    write_uci_line("bestmove 0000");
+                }
             }
-            None => {
-                self.send_string(&format!(
-                    "info string no forced mate within {} plies",
-                    self.max_ply
-                ));
-                self.send_string("bestmove 0000");
-            }
+        });
+
+        self.search = Some(RunningSearch { stop, join: handle });
+    }
+
+    /// Stops the running search, if any, and joins the thread.
+    fn stop(&mut self) {
+        if let Some(search) = self.search.take() {
+            search.stop.store(false, Ordering::Relaxed);
+            let _ = search.join.join();
         }
     }
 
     /// Sends name and author.
     fn send_id(&self) {
-        self.send_string("id name C4-E5 Mate");
+        self.send_string(&format!("id name C4-E5 Mate {}", env!("CARGO_PKG_VERSION")));
         self.send_string("id author Eugen Lindorfer");
     }
 
-    /// Sends a placeholder option line.
+    /// Declares the options a GUI may set.
+    ///
+    /// Hash is capped at 1024 MB: 1 MB handles extreme edge cases; 1024 MB
+    /// was measured and gains nothing over the default on any tested position.
     fn send_options(&self) {
-        self.send_string("option");
+        self.send_string(&format!(
+            "option name Hash type spin default {} min {HASH_MIN_MB} max {HASH_MAX_MB}",
+            c4_e5_mate::mate_finder::memo::default_memo_mb()
+        ));
+        self.send_string(&format!(
+            "option name MultiPV type spin default 1 min 1 max {MULTIPV_MAX}"
+        ));
+        self.send_string(&format!(
+            "option name Threads type spin default 1 min 1 max {THREADS_MAX}"
+        ));
     }
 
     /// Sends `uciok`.
@@ -212,11 +493,77 @@ impl Uci {
         self.send_string("readyok");
     }
 
+    /// UCI `setoption` command.
+    ///
+    /// Parses multi-word names, clamps numeric values into range, and ignores
+    /// unknown names silently. A missing or unparseable value leaves the field
+    /// unchanged.
+    fn setoption(&mut self, args: SplitWhitespace) {
+        let (name, value) = match parse_setoption(args) {
+            Some(parsed) => parsed,
+            None => return,
+        };
+
+        if name.eq_ignore_ascii_case("Hash") {
+            if let Some(mb) =
+                self.clamped_option("Hash", value.as_deref(), HASH_MIN_MB, HASH_MAX_MB)
+            {
+                self.hash_mb = Some(mb);
+            }
+        } else if name.eq_ignore_ascii_case("MultiPV") {
+            if let Some(n) = self.clamped_option("MultiPV", value.as_deref(), 1, MULTIPV_MAX) {
+                self.multipv = n;
+            }
+        } else if name.eq_ignore_ascii_case("Threads") {
+            if let Some(n) = self.clamped_option("Threads", value.as_deref(), 1, THREADS_MAX) {
+                self.threads = n;
+            }
+        }
+    }
+
+    /// Parses, clamps and reports a numeric `setoption` value.
+    ///
+    /// Returns `Some(clamped)` and emits an `info string` when the parsed value
+    /// was out of range. A missing or unparseable value emits the range message
+    /// and returns `None`, leaving the caller's field unchanged.
+    fn clamped_option(
+        &self,
+        label: &str,
+        value: Option<&str>,
+        min: usize,
+        max: usize,
+    ) -> Option<usize> {
+        match value.and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => {
+                let clamped = n.clamp(min, max);
+                if clamped != n {
+                    self.send_string(&format!("info string {label} clamped to {clamped}"));
+                }
+                Some(clamped)
+            }
+            None => {
+                self.send_string(&format!(
+                    "info string {label} needs an integer between {min} and {max}"
+                ));
+                None
+            }
+        }
+    }
+
     /// Outputs and logs a string.
     fn send_string(&self, s: &str) {
-        println!("{s}");
+        write_uci_line(s);
         info!("|   {s}");
     }
+}
+
+/// Writes a single line to stdout, locking for the whole line so that output
+/// from the search thread and the main loop cannot interleave.
+fn write_uci_line(s: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{s}");
+    let _ = out.flush();
 }
 
 impl Default for Uci {
@@ -233,69 +580,114 @@ mod tests {
     const CASTLING_FEN: &str = "8/8/8/8/8/8/4QRb1/R3K2k w Q - 0 1";
     const NO_MATE_FEN: &str = "8/8/8/8/8/8/8/4K2k w - - 0 1";
 
-    fn parse_go_ply(cmd: &str) -> (Option<usize>, Option<usize>) {
-        let mut mate_ply: Option<usize> = None;
-        let mut depth_ply: Option<usize> = None;
-        let mut args = cmd.split_whitespace().skip(1);
-        while let Some(word) = args.next() {
-            match word {
-                "mate" => {
-                    if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        mate_ply = Some(2 * n - 1);
-                    }
-                }
-                "depth" => {
-                    if let Some(n) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                        if n % 2 == 1 {
-                            depth_ply = Some(n);
-                        }
-                    }
-                }
-                _ => {
-                    args.next();
-                }
-            }
-        }
-        (mate_ply, depth_ply)
+    fn parse_go_cmd(cmd: &str) -> GoLimits {
+        let mut args = cmd.split_whitespace();
+        assert_eq!(args.next(), Some("go"));
+        parse_go(args)
+    }
+
+    fn parse_setoption_cmd(cmd: &str) -> Option<(String, Option<String>)> {
+        let mut args = cmd.split_whitespace();
+        assert_eq!(args.next(), Some("setoption"));
+        parse_setoption(args)
+    }
+
+    fn apply_setoption(uci: &mut Uci, cmd: &str) {
+        let mut args = cmd.split_whitespace();
+        assert_eq!(args.next(), Some("setoption"));
+        uci.setoption(args);
     }
 
     #[test]
     fn go_mate_4_maps_to_max_ply_7() {
-        let (mate, depth) = parse_go_ply("go mate 4");
-        assert_eq!(mate, Some(7));
-        assert_eq!(depth, None);
+        let limits = parse_go_cmd("go mate 4");
+        assert_eq!(limits.mate_ply, Some(7));
+        assert_eq!(limits.depth_ply, None);
+    }
+
+    #[test]
+    fn go_mate_0_is_rejected() {
+        let limits = parse_go_cmd("go mate 0");
+        assert_eq!(limits.mate_ply, None);
+    }
+
+    #[test]
+    fn go_mate_usize_max_is_rejected() {
+        let limits = parse_go_cmd("go mate 18446744073709551615");
+        assert_eq!(limits.mate_ply, None);
     }
 
     #[test]
     fn go_depth_7_maps_to_max_ply_7() {
-        let (mate, depth) = parse_go_ply("go depth 7");
-        assert_eq!(mate, None);
-        assert_eq!(depth, Some(7));
+        let limits = parse_go_cmd("go depth 7");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(7));
     }
 
     #[test]
     fn go_mate_and_depth_together_mate_wins() {
-        let (mate, depth) = parse_go_ply("go mate 4 depth 9");
-        assert_eq!(mate, Some(7));
-        assert_eq!(depth, Some(9));
-        let resolved = mate.or(depth).unwrap_or(DEFAULT_MAX_PLY);
+        let limits = parse_go_cmd("go mate 4 depth 9");
+        assert_eq!(limits.mate_ply, Some(7));
+        assert_eq!(limits.depth_ply, Some(9));
+        let resolved = limits
+            .mate_ply
+            .or(limits.depth_ply)
+            .unwrap_or(DEFAULT_MAX_PLY);
         assert_eq!(resolved, 7);
     }
 
     #[test]
     fn bare_go_gives_default_max_ply() {
-        let (mate, depth) = parse_go_ply("go");
-        assert_eq!(mate, None);
-        assert_eq!(depth, None);
-        let resolved = mate.or(depth).unwrap_or(DEFAULT_MAX_PLY);
+        let limits = parse_go_cmd("go");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, None);
+        let resolved = limits
+            .mate_ply
+            .or(limits.depth_ply)
+            .unwrap_or(DEFAULT_MAX_PLY);
         assert_eq!(resolved, DEFAULT_MAX_PLY);
     }
 
     #[test]
-    fn depth_8_is_rejected() {
-        let (mate, depth) = parse_go_ply("go depth 8");
-        assert_eq!(mate, None);
-        assert_eq!(depth, None);
+    fn depth_8_rounds_down_to_7() {
+        let limits = parse_go_cmd("go depth 8");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(7));
+    }
+
+    #[test]
+    fn depth_24_rounds_down_to_23() {
+        let limits = parse_go_cmd("go depth 24");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(23));
+    }
+
+    #[test]
+    fn depth_23_stays_23() {
+        let limits = parse_go_cmd("go depth 23");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(23));
+    }
+
+    #[test]
+    fn depth_2_rounds_down_to_1() {
+        let limits = parse_go_cmd("go depth 2");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(1));
+    }
+
+    #[test]
+    fn depth_1_stays_1() {
+        let limits = parse_go_cmd("go depth 1");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(1));
+    }
+
+    #[test]
+    fn depth_0_rounds_up_to_1() {
+        let limits = parse_go_cmd("go depth 0");
+        assert_eq!(limits.mate_ply, None);
+        assert_eq!(limits.depth_ply, Some(1));
     }
 
     #[test]
@@ -338,5 +730,125 @@ mod tests {
         let position = Position::new(NO_MATE_FEN.to_string(), 3);
         let pv = position.principal_variation();
         assert!(pv.is_none());
+    }
+
+    #[test]
+    fn position_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Position>();
+    }
+
+    #[test]
+    fn setoption_parses_simple_name_and_value() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Hash value 64"),
+            Some(("Hash".to_string(), Some("64".to_string())))
+        );
+    }
+
+    #[test]
+    fn setoption_parses_multi_word_name_without_value() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Clear Hash"),
+            Some(("Clear Hash".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn setoption_parses_multi_word_name_with_value() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Clear Hash value 1"),
+            Some(("Clear Hash".to_string(), Some("1".to_string())))
+        );
+    }
+
+    #[test]
+    fn setoption_requires_name_token() {
+        assert_eq!(parse_setoption_cmd("setoption Hash value 64"), None);
+    }
+
+    #[test]
+    fn setoption_requires_name_after_token() {
+        assert_eq!(parse_setoption_cmd("setoption name"), None);
+    }
+
+    #[test]
+    fn setoption_missing_value_after_token_is_none() {
+        assert_eq!(
+            parse_setoption_cmd("setoption name Hash value"),
+            Some(("Hash".to_string(), None))
+        );
+    }
+
+    #[test]
+    fn hash_within_range_is_stored() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value 64");
+        assert_eq!(uci.hash_mb, Some(64));
+    }
+
+    #[test]
+    fn hash_above_max_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value 99999");
+        assert_eq!(uci.hash_mb, Some(HASH_MAX_MB));
+    }
+
+    #[test]
+    fn hash_below_min_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value 0");
+        assert_eq!(uci.hash_mb, Some(HASH_MIN_MB));
+    }
+
+    #[test]
+    fn threads_within_range_is_stored() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Threads value 8");
+        assert_eq!(uci.threads, 8);
+    }
+
+    #[test]
+    fn threads_below_min_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Threads value 0");
+        assert_eq!(uci.threads, 1);
+    }
+
+    #[test]
+    fn threads_above_max_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Threads value 99999");
+        assert_eq!(uci.threads, THREADS_MAX);
+    }
+
+    #[test]
+    fn setoption_name_is_case_insensitive() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name threads value 4");
+        assert_eq!(uci.threads, 4);
+    }
+
+    #[test]
+    fn multipv_above_max_is_clamped() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name MultiPV value 500");
+        assert_eq!(uci.multipv, MULTIPV_MAX);
+    }
+
+    #[test]
+    fn hash_bad_value_leaves_state_unchanged() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Hash value abc");
+        assert_eq!(uci.hash_mb, None);
+    }
+
+    #[test]
+    fn unknown_option_leaves_state_unchanged() {
+        let mut uci = Uci::new();
+        apply_setoption(&mut uci, "setoption name Nonsense value 7");
+        assert_eq!(uci.hash_mb, None);
+        assert_eq!(uci.multipv, 1);
+        assert_eq!(uci.threads, 1);
     }
 }

@@ -48,8 +48,8 @@ impl Position {
     /// every child whose distance is at most one less. Distance strictly
     /// decreases along every edge, so the graph is acyclic.
     pub fn solution_graph(&self) -> Option<SolutionGraph> {
-        let mut cache = self.memo_for();
-        let root_distance = self.search_distance(&mut cache)?;
+        let cache = self.memo_for();
+        let root_distance = self.search_distance(&cache)?;
         let mut graph = SolutionGraph { nodes: Vec::new() };
         let mut index = NodeIndex::default();
         self.build_graph_node(
@@ -58,7 +58,7 @@ impl Position {
             true,
             &mut graph,
             &mut index,
-            &mut cache,
+            &cache,
         );
         Some(graph)
     }
@@ -76,7 +76,7 @@ impl Position {
         is_alpha: bool,
         graph: &mut SolutionGraph,
         index: &mut NodeIndex,
-        cache: &mut Memo,
+        cache: &Memo,
     ) -> u32 {
         let hash = board.hash();
         if let Some(&existing) = index.get(&hash) {

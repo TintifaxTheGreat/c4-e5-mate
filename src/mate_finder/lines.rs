@@ -7,7 +7,7 @@ use cozy_chess::{Board, GameStatus, Move};
 impl Position {
     /// Returns the forced-mate distance in plies, or `None` if there is no
     /// forced mate within `max_ply`, using the supplied memo.
-    pub(crate) fn distance_with(&self, cache: &mut Memo) -> Option<usize> {
+    pub(crate) fn distance_with(&self, cache: &Memo) -> Option<usize> {
         self.search_distance(cache)
     }
 
@@ -28,8 +28,8 @@ impl Position {
     /// fastest mate in the ordinary sense. The search and the solution walkers
     /// apply the same rule, so verification and enumeration agree.
     pub fn verify_line(&self, moves: &[Move]) -> bool {
-        let mut cache = self.memo_for();
-        self.verify_line_with(moves, &mut cache)
+        let cache = self.memo_for();
+        self.verify_line_with(moves, &cache)
     }
 
     /// Returns true if `moves` is an optimal forced-mate line from this
@@ -37,7 +37,7 @@ impl Position {
     ///
     /// A line longer than the search horizon cannot be an optimal mate line, so
     /// it is rejected up front.
-    fn verify_line_with(&self, moves: &[Move], cache: &mut Memo) -> bool {
+    pub(crate) fn verify_line_with(&self, moves: &[Move], cache: &Memo) -> bool {
         if moves.len() > self.max_ply {
             return false;
         }
@@ -74,9 +74,9 @@ impl Position {
     /// Returns the forced-mate distance and whether `moves` is an optimal
     /// line, sharing a single memo between the two.
     pub fn check_line(&self, moves: &[Move]) -> (Option<usize>, bool) {
-        let mut cache = self.memo_for();
-        let distance = self.distance_with(&mut cache);
-        let ok = self.verify_line_with(moves, &mut cache);
+        let cache = self.memo_for();
+        let distance = self.distance_with(&cache);
+        let ok = self.verify_line_with(moves, &cache);
         (distance, ok)
     }
 
@@ -96,19 +96,12 @@ impl Position {
     ///
     /// `f` is never called if there is no forced mate within `max_ply`.
     pub fn for_each_solution(&self, mut f: impl FnMut(&[Move])) {
-        let mut cache = self.memo_for();
-        let Some(target_depth) = self.search_distance(&mut cache) else {
+        let cache = self.memo_for();
+        let Some(target_depth) = self.search_distance(&cache) else {
             return;
         };
         let mut path = Vec::new();
-        self.collect_solutions(
-            &self.board,
-            &mut path,
-            &mut f,
-            true,
-            target_depth,
-            &mut cache,
-        );
+        self.collect_solutions(&self.board, &mut path, &mut f, true, target_depth, &cache);
     }
 
     /// Find every forced-mate line available to the side to move within
@@ -159,7 +152,7 @@ impl Position {
         emit: &mut F,
         is_alpha: bool,
         to_mate: usize,
-        cache: &mut Memo,
+        cache: &Memo,
     ) {
         if board.status() == GameStatus::Won {
             if !is_alpha {

@@ -29,8 +29,6 @@ fn eval(
 ) -> Option<usize> {
     let our_turn = b.side_to_move() == mating;
     match b.status() {
-        // The side to move is checkmated. Only a mated defender is a solution;
-        // if the mating side is mated, the line is lost, not won.
         GameStatus::Won => return if our_turn { None } else { Some(0) },
         GameStatus::Drawn => return None,
         GameStatus::Ongoing => {}
@@ -256,7 +254,6 @@ fn cross_check_scattered() {
         if b.status() != GameStatus::Ongoing {
             continue;
         }
-        // cozy-chess's validity check does not reject adjacent kings.
         if kings_adjacent(&b) {
             continue;
         }
@@ -302,7 +299,8 @@ fn cross_check_scattered() {
 #[test]
 fn cross_check_playouts() {
     let mut rng = Rng(0x5151_9a7e_1234_abcd);
-    let (mut checked, mut mates, mut castling, mut ep, mut mismatches, mut bounded_mismatches) = (0, 0, 0, 0, 0, 0);
+    let (mut checked, mut mates, mut castling, mut ep, mut mismatches, mut bounded_mismatches) =
+        (0, 0, 0, 0, 0, 0);
     while checked < 400 {
         let Some(b) = playout_position(&mut rng) else {
             continue;
@@ -348,14 +346,17 @@ fn cross_check_playouts() {
     );
 }
 
+/// A mated mating side is not a solution.
+///
+/// Black's Qxb7 checkmates White, the side trying to mate, so the position
+/// has no solution. Also asserts that already-mated or stalemated positions
+/// yield no solutions.
 #[test]
 fn mating_side_mated_is_not_a_solution() {
-    // Black's Qxb7 checkmates White, the side trying to mate.
     let fen = "2k5/K7/8/8/5R2/2P2Q2/1q4r1/8 w - - 0 1";
     assert_eq!(app(fen, 3, None), reference(fen, 3));
     assert!(app(fen, 3, None).is_empty());
 
-    // White is already checkmated / stalemated: no solutions.
     for fen in [
         "7k/8/8/8/8/8/6PP/r6K w - - 0 1",
         "7k/8/8/8/8/8/5q2/7K w - - 0 1",

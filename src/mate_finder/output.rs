@@ -67,9 +67,9 @@ pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
     writeln!(out, "[SetUp \"1\"]")?;
     writeln!(out, "[Result \"*\"]")?;
     writeln!(out)?;
-    let mut cache = pos.memo_for();
-    if let Some(root_distance) = pos.search_distance(&mut cache) {
-        write_pgn_tree(pos, out, &pos.board, 0, root_distance, &mut cache)?;
+    let cache = pos.memo_for();
+    if let Some(root_distance) = pos.search_distance(&cache) {
+        write_pgn_tree(pos, out, &pos.board, 0, root_distance, &cache)?;
         write!(out, " ")?;
     }
     writeln!(out, "*")
@@ -91,7 +91,7 @@ fn write_pgn_tree<W: Write>(
     board: &Board,
     ply: u32,
     to_mate: usize,
-    cache: &mut Memo,
+    cache: &Memo,
 ) -> std::io::Result<()> {
     let is_alpha = ply.is_multiple_of(2);
     let move_num = ply / 2 + 1;

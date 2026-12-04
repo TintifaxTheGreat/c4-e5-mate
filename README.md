@@ -49,8 +49,8 @@ Three semantics are worth knowing because they surprise people:
   runs as a CLI; without arguments it enters the UCI loop.
 
 ```bash
-cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--min-cache-horizon N] [--memo-mb N] [--forced]
-cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose]
+cargo run --release -- --fen FEN|@FILE [--max-ply N] [--format best|lines|pgn|dot] [--out FILE] [--no-progress] [--stats] [--memo-mb N] [--forced] [--profile-root] [--max-time SECONDS] [--threads N]
+cargo run --release -- --epd EPD|@FILE [--max-mate N] [--limit N] [--verbose] [--max-time SECONDS] [--memo-mb N] [--threads N]
 ```
 
 A bare argument is a value; a value prefixed with `@` is read from a file.
@@ -136,41 +136,64 @@ When stderr is not a terminal, no bar is drawn and output stays clean.
 
 `--stats` prints a single line to stderr after the search completes, reporting
 nodes evaluated, cache probes, hits on `exact`, hits on `failed_depth`, misses,
-inserts, insert-skips, peak entry count, the table budget in megabytes, and peak
+inserts, peak entry count, the table budget in megabytes, and peak
 resident memory in megabytes. It is only available in `--fen` mode.
 
 `table_mb` is a **budget, not consumption**. The table is allocated with zeroed
-pages that fault in lazily, so a shallow search reports a 16 MB budget beside a
-6 MB peak. Compare `table_mb` against `peak_rss_mb` to see how much of the
+pages that fault in lazily, so a shallow search reports a 256 MB budget beside a
+peak of a few megabytes. Compare `table_mb` against `peak_rss_mb` to see how much of the
 budget a position actually touched.
 
 ### `--memo-mb`: the transposition table
 
-The table is a fixed-size, 4-way bucketed array, allocated once and never
-grown; when a bucket is full the entry searched at the shallowest horizon is
-evicted. **Memory is therefore bounded by the allocation regardless of position
+The table is a fixed-size, 8-way bucketed array — eight 8-byte slots per
+64-byte cache line — allocated once and never grown; when a bucket is full the
+entry searched at the shallowest horizon is evicted. **Memory is therefore bounded by the allocation regardless of position
 complexity**, and the answer never depends on the table size — a smaller table
 simply recomputes more.
 
-The default is **half the L3 cache size** (read from sysfs), clamped to 4–256 MB
-and additionally capped at 40% of available memory. On a machine with 32 MiB of
-L3 that is 16 MB. The target is cache residency rather than capacity: this
-search is memory-latency-bound, so a table that fits in L3 makes every probe an
-L3 hit, and a bigger table costs **both** memory and time.
+The default is **256 MB**, reduced to 128 MB when the kernel reports
+transparent huge pages unavailable, and additionally capped at 40% of available
+memory with a floor of 16 MB. The figure does not depend on the hardware, which
+is deliberate: an earlier rule used half the L3 cache size, which would pick
+4 MB on an 8 MB-L3 laptop and 128 MB on a large server — a 32x spread driven by
+a number that does not predict what the search needs.
 
-That is worth stating plainly because it inverts the usual expectation. A
-larger table always does less *work* and more often takes *longer*:
+**A larger table always does less work, and usually takes slightly longer.**
+Wall time and peak RSS, quiet machine, five alternating repetitions:
 
-| position | 4 MB | **16 MB (default)** | 64 MB | 256 MB |
-|---|---|---|---|---|
-| sparse K+R, 15 plies | 0.08 s / 8 MB | **0.09 s / 20 MB** | 0.14 s / 68 MB | 0.27 s / 206 MB |
-| dense middlegame, 11 plies | 0.38 s / 8 MB | **0.42 s / 20 MB** | 0.44 s / 68 MB | 0.60 s / 260 MB |
-| dense middlegame, 13 plies | 13.01 s / 9 MB | **12.76 s / 21 MB** | 13.67 s / 69 MB | 13.73 s / 261 MB |
+| position | 16 MB | 256 MB (default) |
+|---|---|---|
+| sparse K+R, 15 plies | 0.08 s / 20 MB | 0.11 s / 260 MB |
+| dense middlegame, 11 plies | 0.29 s / 20 MB | 0.39 s / 260 MB |
+| tactical, 11 plies | 2.46 s / 20 MB | 2.86 s / 260 MB |
+| dense middlegame, 13 plies | 8.61 s / 21 MB | 9.24 s / 261 MB |
 
-Medians of three runs. At 13 plies the 256 MB table searches 51.4M nodes against
-the 16 MB table's 61.9M — 17% less work for 8% more time and twelve times the
-memory. **Leave the default alone unless you have measured a gain on your own
-position.**
+So why default to the slower size? **Because the penalty for being too big is
+bounded and the penalty for being too small is not.** Three positions from the
+15-ply-plus dense suite:
+
+| position | 16 MB | 256 MB |
+|---|---|---|
+| 15 plies, 18 pieces | 1.22 s / 8,094,969 nodes | 1.55 s / 8,029,378 nodes |
+| 15 plies, 18 pieces | 9.55 s / 62,716,094 nodes | 10.15 s / 51,201,235 nodes |
+| **19 plies, 17 pieces** | **69.9 s / 438,663,003 nodes** | **4.4 s / 19,836,207 nodes** |
+
+The last row is the whole argument: at 16 MB that position thrashes, searching
+twenty times the nodes and taking **16x longer**. The same position needs
+27.8 s at 64 MB and 9.6 s at 128 MB, so 256 MB is simply the first size at
+which it stops filling the table. Against that, the cost of the larger default
+is a predictable 7–16% on positions that were never in trouble.
+
+Practical advice, then: **if you are searching one dense position repeatedly and
+have measured it, `--memo-mb 16` is likely 7–16% faster.** If you are searching
+unknown positions, or anything deep, leave the default alone — the downside it
+protects you from is far larger than the margin it costs.
+
+Sizing is driven by capacity, not cache residency. Every position measured
+filled its table completely: `peak_entries` lands exactly on capacity even at
+256 MB, so there is no size at which the live set becomes cache-resident and
+nothing to be gained by aiming for one.
 
 Two details that otherwise look like bugs:
 
@@ -182,13 +205,13 @@ Two details that otherwise look like bugs:
 
 It is only available in `--fen` mode.
 
-`--min-cache-horizon N` is a **legacy tuning knob**, kept for experimentation.
-It skips memoising any node whose remaining search horizon is below `N` plies,
-trading recomputation for memory. It was useful when the table was unbounded and
-a dense 13-ply search peaked above 3 GB; with a bounded table defaulting to
-16 MB there is little left for it to save. The default of `1` inserts every
-non-terminal node. Skipping an insert never changes the answer, only the time
-taken, so any value is correct. It is only available in `--fen` mode.
+Alpha nodes — the mating side's — try likely checking moves first. Once any
+mate is found the horizon narrows to `min_d - 1`, so finding a short mate early
+makes every later sibling cheap: worth **−27% nodes and −28% time** at 13 plies.
+The cost is two extra move-generation passes per node, which is **not** recovered
+when no mate exists inside the horizon, because narrowing never engages — a
+sparse no-mate search measured about **4% slower** (0.52 → 0.54 s). Accepted:
+the loss is sub-second and the gain is seconds.
 
 The final mating ply generates only moves that can give check, because checkmate
 requires the king to be in check and a non-checking move can therefore never be
@@ -204,11 +227,54 @@ whole subtrees. Also unconditional.
 > **Warning:** a single deep position can allocate gigabytes. Use `--max-mate`
 > and `--limit` to bound how deep and how many positions are attempted.
 
+### `--threads`: parallel search
+
+`--threads N` runs the search on N threads. **The default is 1**, deliberately:
+a single-threaded search visits a deterministic number of nodes, and that node
+count is the project's sharpest regression detector. Parallel runs do not
+reproduce it. Every benchmark and every comparison in this repository is
+measured at `--threads 1` for that reason.
+
+Parallelism is also available over UCI as the standard `Threads` option.
+
+**Correctness is unaffected.** Threads only change the order in which work is
+done, never the result: the mate distance and the set of optimal root moves are
+identical at every thread count. The transposition table is shared, which is
+safe here in a way it would not be for a playing engine, because every entry is
+a *fact* — a proven mate distance, or a proven absence of one within some
+horizon — and a fact is true regardless of which thread established it.
+
+What you can expect depends entirely on the position, and the spread is large:
+
+| position | 1 thread | 8 threads | |
+|---|---|---|---|
+| 50 root moves, top move 42.6% of the work | 420.5 s | **113.6 s** | **3.70x** |
+| 32 root moves, top move 96.4% of the work | 28.5 s | 27.9 s | 1.02x |
+| 2,333-node search | 0.024 s | 0.024 s | unchanged |
+
+**The dominant factor is how evenly the work is spread across root moves.** Run
+`--profile-root` to see that distribution for your position: if one move holds
+almost all the time, extra threads have nothing to do, and no amount of them
+will help.
+
+Two further notes for anyone extending this:
+
+- **Splitting is confined to alpha nodes** — the mating side's. Defender nodes
+  stop as soon as one reply survives, so splitting them speculates against the
+  move ordering and was measured at **3.4x more nodes**. It is deliberately not
+  done.
+- **Parallel search here searches slightly *fewer* nodes, not more** — about 6%
+  fewer on the position above. Threads share the best proven mate distance
+  found so far, and a short mate discovered by a later root move tightens the
+  horizon for siblings sooner than a sequential pass would have reached it.
+  That is the opposite of the usual expectation for parallel search.
+
 ## Performance and memory
 
 Measured on an AMD Ryzen 7 5700X (8 cores, 32 MiB L3) with 31 GB of RAM,
-release build, one position at a time, `--no-progress --stats`, default 16 MB
-table, wall times are medians of three runs.
+release build, one position at a time, `--no-progress --stats`, `--memo-mb 16`
+(the figures below predate the 256 MB default; see `--memo-mb` above for the
+effect of table size), wall times are medians of three runs.
 
 Dense middlegame,
 `7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1`:
@@ -216,22 +282,31 @@ Dense middlegame,
 | plies | wall | peak RSS | nodes | live entries |
 |---|---|---|---|---|
 | 7 | 0.01 s | 20 MB | 18,382 | 13,191 |
-| 9 | 0.05 s | 20 MB | 185,950 | 129,626 |
-| 11 | 0.42 s | 20 MB | 1,705,994 | 881,214 |
-| 13 | 12.76 s | 21 MB | 61,931,864 | 1,048,576 (table full) |
+| 9 | 0.05 s | 20 MB | 186,049 | 129,744 |
+| 11 | 0.38 s | 21 MB | 1,808,284 | 910,857 |
+| 13 | 8.94 s | 21 MB | 45,060,574 | 1,048,576 (table full) |
 
 Sparse endgame, `4k3/8/8/8/8/8/8/3RK3 w - - 0 1` (K+R vs K):
 
 | plies | wall | peak RSS | nodes | live entries |
 |---|---|---|---|---|
-| 11 | 0.03 s | 20 MB | 126,509 | 27,495 |
-| 15 | 0.09 s | 20 MB | 836,912 | 101,604 |
+| 11 | 0.02 s | 20 MB | 126,518 | 27,512 |
+| 15 | 0.09 s | 21 MB | 834,932 | 101,761 |
+
+Absolute wall times carry about **10% batch-to-batch uncertainty** even on an
+idle machine — the same dense 13-ply case measured 8.93 s and 9.91 s minutes
+apart. Within a single batch the spread is far tighter (9.52 / 9.51 / 9.49), so
+figures measured together are comparable with each other; figures measured
+hours apart are not. That is why the benchmark suite asserts node counts and
+merely reports times, and why `scripts/ab.sh` interleaves two builds rather
+than timing them in sequence.
 
 **Peak memory is essentially flat.** It is set by the table budget, not by the
-position, which is the point of a bounded table: a 13-ply dense search and a
-mate-in-1 both sit near 20 MB. The table saturates at 13 plies — 1,048,576
-entries is exactly the 16 MB capacity — and the search absorbs that by
-recomputing rather than by growing.
+position, which is the point of a bounded table: at `--memo-mb 16` a 13-ply
+dense search and a mate-in-1 both sit near 20 MB. The table saturates — at
+16 MB, 1,048,576 entries is exactly its capacity — and the search absorbs that
+by recomputing rather than by growing. Saturation is not peculiar to small
+tables: every position measured filled its table at 256 MB too.
 
 **Time is now the binding constraint, not memory.** Cost still grows steeply and
 unevenly with depth, and the growth factor itself grows: on a deep forced-mate
@@ -240,12 +315,13 @@ the final depth was 97% of the whole run. That is why no completion estimate is
 offered.
 
 Position type matters more than depth: the sparse endgame reaches 15 plies in
-0.09 s, while the dense middlegame needs 12.76 s for 13.
+0.09 s, while the dense middlegame needs 8.94 s for 13.
 
 Throughput runs at roughly **4 million nodes per second** on this machine, which
 is a more stable predictor than any per-depth extrapolation.
 
-The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **3.56 s**.
+The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **1.39 s**,
+all 111 found, 3,814,805 nodes at about 2.8M nodes/s.
 
 ## Limitations
 
@@ -287,6 +363,78 @@ The dev profile deliberately sets `opt-level = 1`. At the default `opt-level = 0
 the suite takes about 269 s instead of about 12 s, because the compute-bound
 search needs the optimizer to inline `cozy-chess`'s bitboard code. This is
 intentional; do not remove it.
+
+## Benchmarks
+
+`tests/benchmark.rs` asserts node counts for a small set of canonical positions
+and a corpus slice. The suite exists so that an unintended search change fails
+a test instead of needing to be noticed.
+
+### Running it
+
+```bash
+cargo test
+```
+
+runs the fast cases automatically, costing about 1.5 s. They assert node counts,
+so an unintended search change fails the build.
+
+```bash
+cargo test --release --test benchmark -- --ignored --nocapture
+```
+
+runs the slow cases and the corpus. Takes roughly a minute. Use `--release`: the
+dev profile is slower, mostly because `validate_check_gen` runs under
+`debug_assertions` and re-generates moves at every final-ply node to verify the
+superset argument.
+
+### Node counts are asserted; wall times are only reported
+
+This is the central design rule. Node counts are deterministic and
+machine-independent. Wall times on one machine drifted about 10% within an hour,
+which is larger than most effects worth chasing, so asserting them would make
+the suite flaky and it would end up ignored or deleted.
+
+### Three node-count figures exist, and all three are correct
+
+- The single-position baselines and the corpus figure of 3,790,932 are measured
+  through `mate_distance()`, the pure search.
+- The `--epd` runner reports 3,814,805 for the same slice, because it uses
+  `check_line` for entries carrying PV data.
+- The CLI's default `best` format is higher again on positions where a mate is
+  found, because it re-evaluates every root move afterwards to collect all
+  optimal moves — 183,764 extra nodes at the dense 13-ply case.
+
+Comparing any two of these is a mistake; each is only comparable with itself.
+
+### How to update a baseline
+
+When a change moves a node count intentionally: update the figure and the `note`
+field in the same commit, and say in the note what changed it. The note exists
+to stop a failing assertion being silently bumped — the number alone carries no
+evidence that the move was intended or in the right direction.
+
+### Node count is a tripwire, not a verdict
+
+The checks-first ordering change raised the dense 11-ply node count by 6% while
+making it about 10% faster, because it altered per-node cost. So a changed node
+count means "look at this", not "revert this".
+
+### Time budgets
+
+Each case carries a budget 5–10x its measured time. The budget exists because
+Rust's test harness has no per-test timeout, so a pathologically slow or
+hanging search would otherwise block `cargo test` forever. Truncation is checked
+before the node assertion, since a stopped search has a meaningless node count
+and reporting a mismatch would misdiagnose it. A separate test asserts no fast
+case exceeds half its budget, so budgets cannot silently drift too tight.
+
+### Corpus
+
+The 111-entry `#1`–`#4` slice of `matetrackpv.epd` is asserted at 3,790,932
+nodes with 111/111 solved. It lives outside the repository, at
+`/home/eugen/work/python/matetrack/`, so the test skips rather than fails when
+it is absent.
 
 ## License
 
