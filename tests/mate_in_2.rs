@@ -32,6 +32,7 @@ static TEST_RESOURCE: &[&str] = &[
 #[test_case(5)]
 #[test_case(6)]
 #[test_case(7)]
+#[test_case(8)]
 fn test_mate_in_2(i: usize) {
     let str: Vec<&str> = TEST_RESOURCE[i].split(";").collect();
     let p = Position::new(str[0].to_string(), 3);

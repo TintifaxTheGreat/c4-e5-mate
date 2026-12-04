@@ -52,8 +52,8 @@ const FAST: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 11,
         forced: false,
-        nodes: 1_557_091,
-        note: "pinned at 256 MB, 2026-11-29",
+        nodes: 830_007,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 10.0,
     },
     Case {
@@ -73,8 +73,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 11,
         forced: false,
-        nodes: 12_312_332,
-        note: "pinned at 256 MB, 8-byte slots, 2026-11-29",
+        nodes: 27_572,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -82,8 +82,8 @@ const SLOW: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 13,
         forced: false,
-        nodes: 37_036_734,
-        note: "pinned at 256 MB, 8-byte slots, 2026-11-29; measured via mate_distance()",
+        nodes: 13_026_585,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 180.0,
     },
     Case {
@@ -91,8 +91,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 31,
         forced: true,
-        nodes: 131_827_287,
-        note: "pinned at 256 MB, 8-byte slots, 2026-11-29; measured via mate_distance()",
+        nodes: 137_876_297,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 600.0,
     },
 ];
@@ -228,7 +228,7 @@ fn corpus_111() {
     assert_eq!(solved, slice.len(), "every #1-#4 entry should be solved");
     assert_eq!(slice.len(), 111, "the #1-#4 slice should hold 111 entries");
     assert_eq!(
-        nodes, 3_790_778,
+        nodes, 2_607_157,
         "corpus node total changed. This is deterministic, so a change means the \
          search changed. If that was intended, update this figure and say what changed."
     );

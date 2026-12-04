@@ -57,11 +57,6 @@ fn build_position(opts: &FenOptions) -> Position {
     } else {
         position
     };
-    let position = if opts.weighted_defender {
-        position.with_weighted_defender_sort()
-    } else {
-        position
-    };
     let position = if opts.profile_root {
         position.with_profile_root()
     } else {

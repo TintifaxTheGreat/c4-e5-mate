@@ -58,8 +58,8 @@ const CASES: &[Case] = &[
         fen: "1q2B2q/2q1B1q1/3qkq2/qrr1rRRQ/3QKQ2/2Q3Q1/1Q2n2Q/Q3n3 w - -",
         mate_moves: 10,
         pieces: 26,
-        nodes: 2_333,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 2_230,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -67,8 +67,8 @@ const CASES: &[Case] = &[
         fen: "5k2/p1p1pPpK/p3P1P1/6p1/8/p1p4P/P1P5/8 w - -",
         mate_moves: 12,
         pieces: 16,
-        nodes: 70_667,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 63_248,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -76,8 +76,8 @@ const CASES: &[Case] = &[
         fen: "7K/1p2p1p1/4P1Pk/1P4pP/2Bp2P1/p7/P2P4/8 w - -",
         mate_moves: 10,
         pieces: 16,
-        nodes: 62_034,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 57_298,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -85,8 +85,8 @@ const CASES: &[Case] = &[
         fen: "8/3P1p1p/1p3P1P/pPp5/k1P1p3/1pP5/1P2P3/K7 w - -",
         mate_moves: 12,
         pieces: 17,
-        nodes: 257_208,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 151_771,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -94,8 +94,8 @@ const CASES: &[Case] = &[
         fen: "1K6/8/8/8/Qp6/6p1/1pppppp1/1kqbbrrn w - -",
         mate_moves: 8,
         pieces: 17,
-        nodes: 935_433,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 889_685,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -103,8 +103,8 @@ const CASES: &[Case] = &[
         fen: "1K6/8/8/Q7/8/1p4p1/1pppppp1/1kqbbrrn w - -",
         mate_moves: 9,
         pieces: 17,
-        nodes: 1_434_917,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 1_936_548,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -112,8 +112,8 @@ const CASES: &[Case] = &[
         fen: "1n4br/5p1k/p4p1P/p1p2p1K/P1P2p1P/5P2/3N3P/8 w - -",
         mate_moves: 11,
         pieces: 19,
-        nodes: 1_168_527,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 928_293,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 30.0,
     },
     Case {
@@ -121,17 +121,17 @@ const CASES: &[Case] = &[
         fen: "1K6/pp6/qrkBB3/pbP2P2/p1p5/P1P2P2/4P3/8 w - -",
         mate_moves: 8,
         pieces: 18,
-        nodes: 6_733_010,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 3_232_715,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
         name: "m11-b",
-        fen: "8/1p1p1p2/3P1P2/PP3p2/p4P1p/2c2P1k/P1P3pB/6K1 w - -",
+        fen: "8/1p1p1p2/3P1P2/PP3p2/p4P1p/2p2P1k/P1P3pB/6K1 w - -",
         mate_moves: 11,
         pieces: 19,
-        nodes: 10_596_053,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 2_871_143,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -139,8 +139,8 @@ const CASES: &[Case] = &[
         fen: "8/3p1p1p/3P1P1P/8/4B1p1/2p1p1P1/p1p1P1R1/kbK5 w - -",
         mate_moves: 12,
         pieces: 18,
-        nodes: 11_712_567,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 146_588,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -148,8 +148,8 @@ const CASES: &[Case] = &[
         fen: "1b2r3/2B2n2/k2P2b1/3n2Pp/3P3P/2P1qBK1/2Q1p3/8 w - -",
         mate_moves: 8,
         pieces: 18,
-        nodes: 40_355_766,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 731_984,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 180.0,
     },
     Case {
@@ -157,8 +157,8 @@ const CASES: &[Case] = &[
         fen: "8/3p4/4p3/N5pr/3p4/pK3p2/rpp3b1/kqbn4 w - -",
         mate_moves: 10,
         pieces: 17,
-        nodes: 19_578_400,
-        note: "8-byte slots, 2026-11-29 at 256 MB",
+        nodes: 5_364_058,
+        note: "weighted defender sort, 2026-12-04 at 256 MB",
         budget_secs: 180.0,
     },
 ];
@@ -278,116 +278,6 @@ fn measure_dense_deep() {
         println!(
             "        nodes: {:>14},  distance: {:?} plies,  truncated: {}",
             o.nodes, o.distance, o.truncated
-        );
-    }
-}
-
-/// One weighted-sort measurement for a single (fen, plies, budget_secs) triple.
-fn run_weighted(fen: &str, plies: usize, budget_secs: f64) -> Outcome {
-    let fen = normalise(fen).expect("valid FEN");
-    let p = Position::new(fen, plies)
-        .with_memo_mb(MEMO_MB)
-        .with_time_budget(std::time::Duration::from_secs_f64(budget_secs))
-        .with_weighted_defender_sort();
-    let started = Instant::now();
-    let distance = p.mate_distance();
-    let elapsed = started.elapsed();
-    let stats = p.stats();
-    Outcome { nodes: stats.nodes, elapsed, truncated: p.was_truncated(), distance }
-}
-
-/// Measures every case with the weighted defender sort enabled, 3 reps.
-///
-/// Run with `cargo test --release --test dense_deep -- --ignored --nocapture
-/// measure_weighted_defender`. Reports node counts and wall time for each case
-/// vs the committed (unweighted) baseline, then proposes new baseline numbers.
-/// Re-baseline all suites before the weighted sort can be committed.
-#[test]
-#[ignore]
-fn measure_weighted_defender() {
-    struct Extra { name: &'static str, fen: &'static str, horizon_moves: usize,
-                   has_mate: bool, pieces: usize, baseline_nodes: u64, budget_secs: f64 }
-    let extras: &[Extra] = &[
-        Extra { name: "tactical-11", fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w - - 0 1",
-                horizon_moves: 6, has_mate: false, pieces: 20,
-                baseline_nodes: 12_312_332, budget_secs: 60.0 },
-        Extra { name: "dense-13",    fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
-                horizon_moves: 7, has_mate: true,  pieces: 20,
-                baseline_nodes: 37_036_734, budget_secs: 60.0 },
-    ];
-
-    const REPS: usize = 3;
-    println!("{:14} {:>3} {:>3}  {:>12}  {:>12}  {:>7}  {:>7}",
-             "case", "#", "pcs", "base nodes", "wtd nodes", "nodes", "wall");
-
-    for case in CASES {
-        let base = run_case(case);
-        let mut wtd_nodes = Vec::new();
-        let mut wtd_wall = Vec::new();
-        let mut wtd_dist = None;
-        for _ in 0..REPS {
-            let w = run_weighted(case.fen, case.plies(), case.budget_secs);
-            if w.truncated { println!("  *** TRUNCATED {}", case.name); break; }
-            wtd_nodes.push(w.nodes);
-            wtd_wall.push(w.elapsed.as_secs_f64());
-            wtd_dist = w.distance;
-        }
-        if wtd_nodes.is_empty() { continue; }
-        let nodes = wtd_nodes[0];
-        let wall_min = wtd_wall.iter().cloned().fold(f64::INFINITY, f64::min);
-        let nr = nodes as f64 / base.nodes as f64;
-        let wr = wall_min / base.elapsed.as_secs_f64();
-        println!("{:14} {:>3} {:>3}  {:>12}  {:>12}  {:>6.3}x  {:>6.3}x",
-                 case.name, case.mate_moves, case.pieces,
-                 base.nodes, nodes, nr, wr);
-        assert_eq!(
-            wtd_dist, base.distance,
-            "{}: weighted distance {:?} != base {:?}",
-            case.name, wtd_dist, base.distance
-        );
-    }
-
-    for e in extras {
-        let fen_str = normalise(e.fen).expect("valid FEN");
-        let base_w = {
-            let p = Position::new(fen_str.clone(), 2 * e.horizon_moves - 1)
-                .with_memo_mb(MEMO_MB)
-                .with_time_budget(std::time::Duration::from_secs_f64(e.budget_secs));
-            let s = Instant::now(); let d = p.mate_distance(); let el = s.elapsed();
-            Outcome { nodes: p.stats().nodes, elapsed: el, truncated: p.was_truncated(), distance: d }
-        };
-        let mut wtd_nodes = Vec::new();
-        let mut wtd_wall = Vec::new();
-        let mut wtd_dist = None;
-        for _ in 0..REPS {
-            let w = run_weighted(e.fen, 2 * e.horizon_moves - 1, e.budget_secs);
-            if w.truncated { println!("  *** TRUNCATED {}", e.name); break; }
-            wtd_nodes.push(w.nodes);
-            wtd_wall.push(w.elapsed.as_secs_f64());
-            wtd_dist = w.distance;
-        }
-        if wtd_nodes.is_empty() { continue; }
-        let nodes = wtd_nodes[0];
-        let wall_min = wtd_wall.iter().cloned().fold(f64::INFINITY, f64::min);
-        let nr = nodes as f64 / base_w.nodes as f64;
-        let wr = wall_min / base_w.elapsed.as_secs_f64();
-        println!("{:14} {:>3} {:>3}  {:>12}  {:>12}  {:>6.3}x  {:>6.3}x",
-                 e.name, e.horizon_moves, e.pieces,
-                 base_w.nodes, nodes, nr, wr);
-        assert_eq!(
-            wtd_dist, base_w.distance,
-            "{}: weighted distance {:?} != base {:?}",
-            e.name, wtd_dist, base_w.distance
-        );
-        assert_eq!(
-            base_w.distance.is_some(), e.has_mate,
-            "{}: expected has_mate={} but the search returned {:?}",
-            e.name, e.has_mate, base_w.distance
-        );
-        assert_eq!(
-            base_w.nodes, e.baseline_nodes,
-            "{}: unweighted node count {} != recorded baseline {}; re-baseline before trusting the ratio",
-            e.name, base_w.nodes, e.baseline_nodes
         );
     }
 }

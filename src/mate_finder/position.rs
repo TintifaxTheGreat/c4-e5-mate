@@ -130,10 +130,6 @@ pub struct Position {
     /// Distinct from `running` being false: a deadline that expires after the
     /// search has already finished truncates nothing.
     aborted: Cell<bool>,
-    /// When true, the defender's reply moves are sorted by estimated attacker
-    /// move breadth (captures ordered by captured-piece mobility) rather than
-    /// the default two-pass captures-then-quiet order.
-    weighted_defender_sort: bool,
 }
 
 impl Position {
@@ -190,7 +186,6 @@ impl Position {
             running: Arc::new(AtomicBool::new(true)),
             deadline: None,
             aborted: Cell::new(false),
-            weighted_defender_sort: false,
         }
     }
 
@@ -265,21 +260,6 @@ impl Position {
         self.root_profile.borrow().clone()
     }
 
-    /// Sorts the defender's reply moves by estimated attacker move breadth.
-    ///
-    /// Captures are ordered by the captured piece's pseudo-legal move count
-    /// (most mobile piece captured first), then non-captures follow in
-    /// generator order. The rationale: a defender node fails as soon as one
-    /// reply survives, so the cheapest search examines the most threatening
-    /// reply first, and taking the attacker's most mobile piece removes the
-    /// most of its mating potential. Requires a full attacker move count pass
-    /// once per defender node. Node counts change; re-baseline all suites
-    /// before comparing.
-    pub fn with_weighted_defender_sort(mut self) -> Self {
-        self.weighted_defender_sort = true;
-        self
-    }
-
     /// Returns the memo to use for a search, falling back to a default-sized
     /// fixed table when no size has been configured.
     pub(crate) fn memo_for(&self) -> FixedTable {
@@ -341,7 +321,6 @@ impl Position {
             running: Arc::clone(&self.running),
             deadline: self.deadline,
             aborted: Cell::new(false),
-            weighted_defender_sort: self.weighted_defender_sort,
         }
     }
 
@@ -717,140 +696,72 @@ impl Position {
         } else {
             let mut max_d = 0;
             let mut all_win = true;
-            let enemy = board.colors(!board.side_to_move());
+            let att = !board.side_to_move();
+            let att_king = board.king(att);
+            let att_bb = board.colors(att);
+            let (att_total, att_counts) = att_move_counts(board, att);
 
-            if self.weighted_defender_sort {
-                let att = !board.side_to_move();
-                let att_king = board.king(att);
-                let att_bb = board.colors(att);
-                let (att_total, att_counts) = att_move_counts(board, att);
-
-                let mut scored: Vec<(i32, Move)> = Vec::new();
-                board.generate_moves(|mv_list| {
-                    for mv in mv_list {
-                        let is_cap = att_bb.has(mv.to);
-                        let score = if let Some(ck_piece) =
-                            gives_direct_check(mv, board, att_king, att)
-                        {
-                            let att_after =
-                                if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
-                            let v =
-                                (get_king_moves(att_king) & !att_after).len().max(1) as i32;
-                            let base_v2: i32 = match ck_piece {
-                                Piece::Queen => 3,
-                                Piece::Rook  => 5,
-                                _            => 7,
-                            };
-                            let v2 = if is_cap {
-                                let cap_mat: i32 = match board.piece_on(mv.to) {
-                                    Some(Piece::Queen)  => 9,
-                                    Some(Piece::Rook)   => 5,
-                                    Some(Piece::Bishop) | Some(Piece::Knight) => 3,
-                                    Some(Piece::Pawn)   => 1,
-                                    _ => 0,
-                                };
-                                (base_v2 - cap_mat / 3).max(1)
-                            } else {
-                                base_v2
-                            };
-                            v * v2
-                        } else {
-                            let v = (att_total as i32
-                                - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
-                            .max(1);
-                            let v2 = (v * 7 / 8).max(1);
-                            v * v2
+            let mut scored: Vec<(i32, Move)> = Vec::new();
+            board.generate_moves(|mv_list| {
+                for mv in mv_list {
+                    let is_cap = att_bb.has(mv.to);
+                    let score = if let Some(ck_piece) =
+                        gives_direct_check(mv, board, att_king, att)
+                    {
+                        let att_after =
+                            if is_cap { att_bb ^ mv.to.bitboard() } else { att_bb };
+                        let v =
+                            (get_king_moves(att_king) & !att_after).len().max(1) as i32;
+                        let base_v2: i32 = match ck_piece {
+                            Piece::Queen => 3,
+                            Piece::Rook  => 5,
+                            _            => 7,
                         };
-                        scored.push((score, mv));
-                    }
-                    false
-                });
+                        let v2 = if is_cap {
+                            let cap_mat: i32 = match board.piece_on(mv.to) {
+                                Some(Piece::Queen)  => 9,
+                                Some(Piece::Rook)   => 5,
+                                Some(Piece::Bishop) | Some(Piece::Knight) => 3,
+                                Some(Piece::Pawn)   => 1,
+                                _ => 0,
+                            };
+                            (base_v2 - cap_mat / 3).max(1)
+                        } else {
+                            base_v2
+                        };
+                        v * v2
+                    } else {
+                        let v = (att_total as i32
+                            - if is_cap { att_counts[mv.to as usize] as i32 } else { 0 })
+                        .max(1);
+                        let v2 = (v * 7 / 8).max(1);
+                        v * v2
+                    };
+                    scored.push((score, mv));
+                }
+                false
+            });
 
+            if tracked {
+                self.publish_progress(ply, 0, scored.len() as u64);
+            }
+
+            scored.sort_unstable_by_key(|&(k, _)| k);
+
+            let mut done = 0u64;
+            for (_, mv) in &scored {
                 if tracked {
-                    self.publish_progress(ply, 0, scored.len() as u64);
-                }
-
-                scored.sort_unstable_by_key(|&(k, _)| k);
-
-                let mut done = 0u64;
-                for (_, mv) in &scored {
-                    if tracked {
-                        done += 1;
-                        self.published_done[ply].store(done, Ordering::Relaxed);
-                        for deeper in (ply + 1)..PROGRESS_PLIES {
-                            self.published_total[deeper].store(0, Ordering::Relaxed);
-                        }
-                    }
-                    let mut child = board.clone();
-                    child.play_unchecked(*mv);
-                    match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                        Some(d) => { if d > max_d { max_d = d; } }
-                        None => { all_win = false; break; }
+                    done += 1;
+                    self.published_done[ply].store(done, Ordering::Relaxed);
+                    for deeper in (ply + 1)..PROGRESS_PLIES {
+                        self.published_total[deeper].store(0, Ordering::Relaxed);
                     }
                 }
-            } else {
-                if tracked {
-                    let mut total = 0usize;
-                    board.generate_moves(|moves| {
-                        total += moves.len();
-                        false
-                    });
-                    self.publish_progress(ply, 0, total as u64);
-                }
-                let mut done = 0u64;
-                board.generate_moves(|mut moves| {
-                    moves.to &= enemy;
-                    for mv in moves {
-                        if tracked {
-                            done += 1;
-                            self.published_done[ply].store(done, Ordering::Relaxed);
-                            for deeper in (ply + 1)..PROGRESS_PLIES {
-                                self.published_total[deeper].store(0, Ordering::Relaxed);
-                            }
-                        }
-                        let mut child = board.clone();
-                        child.play_unchecked(mv);
-                        match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                            Some(d) => {
-                                if d > max_d {
-                                    max_d = d;
-                                }
-                            }
-                            None => {
-                                all_win = false;
-                                break;
-                            }
-                        }
-                    }
-                    !all_win
-                });
-                if all_win {
-                    board.generate_moves(|mut moves| {
-                        moves.to &= !enemy;
-                        for mv in moves {
-                            if tracked {
-                                done += 1;
-                                self.published_done[ply].store(done, Ordering::Relaxed);
-                                for deeper in (ply + 1)..PROGRESS_PLIES {
-                                    self.published_total[deeper].store(0, Ordering::Relaxed);
-                                }
-                            }
-                            let mut child = board.clone();
-                            child.play_unchecked(mv);
-                            match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                                Some(d) => {
-                                    if d > max_d {
-                                        max_d = d;
-                                    }
-                                }
-                                None => {
-                                    all_win = false;
-                                    break;
-                                }
-                            }
-                        }
-                        !all_win
-                    });
+                let mut child = board.clone();
+                child.play_unchecked(*mv);
+                match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
+                    Some(d) => { if d > max_d { max_d = d; } }
+                    None => { all_win = false; break; }
                 }
             }
             if all_win {
