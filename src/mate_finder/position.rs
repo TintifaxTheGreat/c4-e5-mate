@@ -156,9 +156,13 @@ impl Position {
     /// This is the single initialiser list shared by [`Position::new`] and
     /// `Default`, so a new field cannot be added to one and forgotten in the
     /// other.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max_ply` exceeds `MAX_TABLE_PLY`, because the transposition
+    /// table stores plies in 7-bit fields and a larger value would silently
+    /// truncate a proven mate distance into a wrong answer.
     fn with_board(board: Board, max_ply: usize) -> Self {
-        // The transposition table stores plies in 7-bit fields; a larger value
-        // would silently truncate a proven mate distance into a wrong answer.
         assert!(
             max_ply <= MAX_TABLE_PLY,
             "max_ply {max_ply} exceeds MAX_TABLE_PLY {MAX_TABLE_PLY}; \
@@ -499,6 +503,10 @@ impl Position {
     /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
     /// defender is not mated, so it is not a solution.
     ///
+    /// On abort, the memo insert is skipped: omitting it costs a re-search and
+    /// never a wrong answer, whereas inserting would record a false
+    /// `failed_depth` for a node abandoned mid-search.
+    ///
     /// In forced mode an alpha node considers only checking moves. The
     /// `check_masks` superset is used as a cheap prefilter: any check the side
     /// to move can give has its destination in `dests` or its source in
@@ -525,8 +533,6 @@ impl Position {
         cache: &Memo,
         ply: usize,
     ) -> Option<usize> {
-        // Callers outside the progress-reporting search pass `UNTRACKED_PLY`,
-        // so the ply alone decides whether this node reports progress.
         let tracked = ply < PROGRESS_PLIES;
         if !self.running.load(Ordering::Relaxed) {
             self.aborted.set(true);
@@ -544,7 +550,6 @@ impl Position {
 
         let nodes = self.nodes.get() + 1;
         self.nodes.set(nodes);
-        // Relaxed: single writer, monotonic counter, no other state depends on ordering.
         if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
             self.published_nodes.store(nodes, Ordering::Relaxed);
             if let Some(deadline) = self.deadline {
@@ -574,18 +579,12 @@ impl Position {
 
         let result: Option<usize> = if is_alpha {
             if ply == 0 && self.threads > 1 && remaining >= SPLIT_MIN_REMAINING {
-                // YBWC: alpha nodes only. Splitting defender nodes inflates node
-                // count — many replies means parallel tasks speculate past the
-                // first capture refutation; few replies (checks) means nothing
-                // to split. Collect all root moves, search the first alone to
-                // get the narrowing bound, then par_iter the rest.
                 let mut moves: Vec<Move> = Vec::new();
                 self.for_each_alpha_move(board, remaining, |mv| moves.push(mv));
                 if tracked {
                     self.publish_progress(ply, 0, moves.len() as u64);
                 }
                 let mut min_d = usize::MAX;
-                // First move: sequential, establishes the bound.
                 if !moves.is_empty() {
                     let first_mv = moves[0];
                     if tracked {
@@ -610,10 +609,8 @@ impl Position {
                         }
                     }
                 }
-                // Remaining moves: parallel, sharing the proven bound.
                 if moves.len() > 1 {
                     let shared_min = Arc::new(AtomicUsize::new(min_d));
-                    // Pre-build (child board, worker) pairs; None child = forced filter.
                     let tail_work: Vec<(Move, Option<Board>, Self)> = moves[1..]
                         .iter()
                         .map(|&mv| {
@@ -673,7 +670,6 @@ impl Position {
                     Some(min_d + 1)
                 }
             } else {
-                // Sequential path — identical to original.
                 let mut min_d = usize::MAX;
                 let mut done = 0u64;
                 let evaluate = |mv: Move| {
@@ -719,30 +715,16 @@ impl Position {
                 }
             }
         } else {
-            // Defender nodes are always sequential. Splitting them wastes nodes:
-            // many replies means capture-first refutes in one or two and parallel
-            // tasks speculate past the refutation; few replies (checks) means
-            // there is nothing worth splitting. Alpha-only is correct policy.
             let mut max_d = 0;
             let mut all_win = true;
             let enemy = board.colors(!board.side_to_move());
 
             if self.weighted_defender_sort {
-                // Sort all defender moves by estimated attacker-response width v*v2.
-                // For captures: v = att_total minus the captured piece's mobility.
-                // For direct checks: v = attacker king escape count, v2 = piece-type
-                //   constant (queen 3, rook 5, B/N 7) reflecting how constrained
-                //   the attacker's reply is.  Capture-checks blend both terms.
-                // Moves are sorted ascending: smallest v*v2 is tried first.
                 let att = !board.side_to_move();
                 let att_king = board.king(att);
                 let att_bb = board.colors(att);
                 let (att_total, att_counts) = att_move_counts(board, att);
 
-                // Collect moves and score them in one pass: each score is computed
-                // exactly once.  sort_unstable_by_key calls its closure twice per
-                // comparison (O(n log n) total); by precomputing scores we reduce
-                // that to O(n) calls and sort by a cheap integer key.
                 let mut scored: Vec<(i32, Move)> = Vec::new();
                 board.generate_moves(|mv_list| {
                     for mv in mv_list {
@@ -901,9 +883,6 @@ impl Position {
                 },
             },
         };
-        // Safe by invariant I3: omitting an insert costs a re-search and never
-        // a wrong answer, whereas inserting here would record a false
-        // `failed_depth` for a node abandoned mid-search.
         if !self.aborted.get() {
             self.inserts.set(self.inserts.get() + 1);
             let bucket = remaining.min(HORIZON_BUCKETS - 1);
@@ -1058,7 +1037,6 @@ impl Position {
             None => self.search_distance_with_progress(&cache, None),
         };
         let root_distance = root_distance?;
-        // Root is an alpha node.
         self.walk_pv(&cache, &self.board, root_distance, true)
     }
 
@@ -1092,7 +1070,6 @@ impl Position {
             return None;
         }
         let mut line = vec![first];
-        // After playing `first` the node is a defender node.
         let rest = self.walk_pv(&cache, &child, root_distance - 1, false)?;
         line.extend(rest);
         Some(line)
@@ -1233,9 +1210,6 @@ impl Position {
         let root_distance =
             self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
 
-        // Collect root moves paired with pre-built worker clones so the
-        // parallel branch can send each (move, worker) to a different thread
-        // without sharing &self (which is !Sync due to Cell counters).
         let mut work: Vec<(Move, Self)> = Vec::new();
         if self.forced {
             let masks = check_masks(&self.board);
@@ -1389,7 +1363,6 @@ fn att_move_counts(board: &Board, att: Color) -> (u32, [u16; 64]) {
             Some(Piece::King) => (get_king_moves(sq) & not_att).len(),
             Some(Piece::Pawn) => {
                 let caps = (get_pawn_attacks(sq, att) & board.colors(def)).len();
-                // Forward step(s): one or two squares depending on start rank.
                 let r = sq.rank() as usize;
                 let f = sq.file();
                 let (fwd_r, start_r) = if att == Color::White {

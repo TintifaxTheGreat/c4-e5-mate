@@ -156,9 +156,6 @@ fn stub_fen_with_moves_applies_the_moves() {
     let lines = s.read_until("bestmove", SEARCH_TIMEOUT);
     s.quit();
 
-    // Before the fix this wrongly reported `score mate 8` and `bestmove a2a4`,
-    // because the `moves` token was consumed by the FEN-field loop and the
-    // outer dispatch never saw it.
     assert!(
         lines.iter().any(|l| l.contains("score mate 7")),
         "expected `score mate 7`; got {lines:?}"
@@ -260,9 +257,6 @@ fn multipv_reports_every_optimal_move_and_no_more() {
     let lines = s.read_until("bestmove", SEARCH_TIMEOUT);
     s.quit();
 
-    // Requesting 5 and receiving 2 is correct: horizon narrowing means
-    // suboptimal moves never get an exact distance, so they cannot be ranked,
-    // and padding would be invented data.
     let multipv_lines: Vec<&String> = lines
         .iter()
         .filter(|l| l.contains("multipv"))

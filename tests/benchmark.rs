@@ -232,7 +232,4 @@ fn corpus_111() {
         "corpus node total changed. This is deterministic, so a change means the \
          search changed. If that was intended, update this figure and say what changed."
     );
-    // The --epd runner reports 3,814,805 for this same slice: it uses check_line
-    // for entries carrying PV data, while this test always uses mate_distance().
-    // Two different questions, two legitimate totals. Never compare them.
 }

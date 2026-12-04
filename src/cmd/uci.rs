@@ -56,9 +56,6 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
             "depth" => {
                 let n: Option<usize> = args.next().and_then(|s| s.parse().ok());
                 if let Some(n) = n {
-                    // The search ends on the mating side's move, so the
-                    // horizon must be odd. Round DOWN: a shallower search
-                    // is within what was asked for, a deeper one is not.
                     let odd = if n % 2 == 0 { n.saturating_sub(1).max(1) } else { n };
                     if odd != n {
                         write_uci_line(&format!(
@@ -249,8 +246,6 @@ impl Uci {
             infinite,
         } = parse_go(args);
 
-        // An explicit mate or depth limit bounds the search by horizon. Otherwise
-        // it is bounded by time, so the horizon must not be the limiting factor.
         let (ply, budget_ms) = if infinite {
             (UCI_TIME_BOUNDED_PLY, None)
         } else {
@@ -299,9 +294,6 @@ impl Uci {
         let handle = std::thread::spawn(move || {
             let on_progress = |event: ProgressEvent| {
                 if let ProgressEvent::DepthFinished { depth, .. } = event {
-                    // A DepthFinished event can describe an aborted depth: the
-                    // driver emits it unconditionally at each boundary, so the
-                    // stop flag is the authority on whether the figure means anything.
                     if !stop_clone.load(Ordering::Relaxed) {
                         return;
                     }
@@ -403,13 +395,10 @@ impl Uci {
     }
 
     /// Declares the options a GUI may set.
+    ///
+    /// Hash is capped at 1024 MB: 1 MB handles extreme edge cases; 1024 MB
+    /// was measured and gains nothing over the default on any tested position.
     fn send_options(&self) {
-        // 256 MB is the measured sweet spot: every position tested saturated its
-        // table completely, so a larger default is simply better capacity.
-        // Transparent huge pages (Step 1) removed the per-page setup charge
-        // that once made big tables slower on short dense searches.
-        // `min 1 max 1024` is kept: 1 MB handles extreme edge cases; 1024 MB
-        // was measured and gains nothing over 256 MB on any tested position.
         self.send_string(&format!(
             "option name Hash type spin default {} min 1 max 1024",
             c4_e5_mate::mate_finder::memo::default_memo_mb()
@@ -434,9 +423,10 @@ impl Uci {
     }
 
     /// UCI `setoption` command.
+    ///
+    /// Tolerant parse: skip the literal `name`, read the id, skip the literal
+    /// `value`, read the value. Unknown names are ignored silently.
     fn setoption(&mut self, mut args: SplitWhitespace) {
-        // Tolerant parse: skip the literal `name`, read the id, skip the
-        // literal `value`, read the value. Unknown names are ignored silently.
         let name = match args.next() {
             Some("name") => args.next(),
             _ => return,
@@ -445,9 +435,7 @@ impl Uci {
             Some(n) => n.to_string(),
             None => return,
         };
-        if args.next().is_some() {
-            // skip the literal `value`
-        }
+        args.next();
         let value = args.next();
 
         if name.eq_ignore_ascii_case("Hash") {

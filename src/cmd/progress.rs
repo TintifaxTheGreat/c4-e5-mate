@@ -90,14 +90,15 @@ impl Painter {
     /// a stop promptly; it does not force an extra repaint, which keeps runs
     /// shorter than one interval from flickering a frame that the summary
     /// immediately erases.
+    ///
+    /// `shown_fraction` is held in the worker thread, not in the snapshot, so
+    /// that display state survives every snapshot replacement: a reset is
+    /// impossible rather than merely avoided.
     fn start(snapshot: Snapshot) -> Self {
         let shared = Arc::new((Mutex::new(snapshot), Condvar::new()));
         let worker = Arc::clone(&shared);
         let handle = thread::spawn(move || {
             let (lock, wake) = &*worker;
-            // Display state that must survive every snapshot replacement;
-            // keeping it here makes a reset impossible rather than merely
-            // avoided.
             let mut shown_fraction = 0.0f64;
             loop {
                 let guard = match lock.lock() {

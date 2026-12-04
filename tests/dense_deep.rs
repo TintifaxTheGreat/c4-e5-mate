@@ -1,21 +1,12 @@
 //! Asserts node counts for dense positions with mates from 15 plies up.
 //!
-//! Why this file exists separately from `benchmark.rs`: that suite's deepest
-//! dense case, `dense-13`, finds a mate in 7, so iterative deepening stops at
-//! 13 plies and raising `--max-ply` on it changes nothing. It therefore cannot
-//! measure the class the project actually cares about — dense middlegame mates
-//! at 15 plies and beyond. Until this file existed, progress on that class was
-//! unmeasurable, and several tuning decisions had been made against a ceiling
-//! that had already been reached.
-//!
 //! Positions come from `matetrackpv.epd`, filtered to at least 16 pieces so
 //! they are genuinely dense rather than endgames that happen to be deep. The
-//! corpus holds 2,059 such positions with mates in 8 moves or more: 516 at
-//! `#8`, 321 at `#9`, 269 at `#10`, 202 at `#11`, 140 at `#12`, thinning to 11
-//! at `#22`. The cases here are a graded sample, chosen to solve fast enough
-//! to be run, not to be representative of the hard end.
+//! cases are a graded sample, ordered by cost rather than by mate length,
+//! because mate length is a poor predictor of difficulty: what drives cost is
+//! how forced the lines are, not how long they run.
 //!
-//! Three rules carried over from `benchmark.rs`, for the same reasons:
+//! Three rules carried over from `benchmark.rs`:
 //!
 //! - Node counts are asserted because they are deterministic. Wall times are
 //!   reported only; they drift about 10% between batches on this machine.
@@ -26,11 +17,9 @@
 //! - Every case is `#[ignore]`d. In the dev profile these cost roughly 3.5x
 //!   their release time, which is far too slow for `cargo test`.
 //!
-//! One rule that is new here. **The table size is pinned** with
-//! `with_memo_mb(MEMO_MB)` rather than left at the default. Node counts depend
-//! on table size, so a suite that uses the default is invalidated every time
-//! the default changes — which is exactly what `hashtable-sizing.md` is about
-//! to do. Pinning costs nothing and makes these baselines survive it.
+//! The table size is pinned with `with_memo_mb(MEMO_MB)` rather than left at
+//! the default. Node counts depend on table size, so a suite that uses the
+//! default is invalidated every time the default changes.
 
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::Position;
@@ -38,17 +27,14 @@ use std::time::Instant;
 
 /// Table size these baselines were measured at, in megabytes.
 ///
-/// Pinned deliberately; see the note at the top of this file. 256 MB is the
-/// size `hashtable-sizing.md` measured as the right default, so this matches
-/// what the engine will do in practice without depending on it.
+/// Pinned deliberately so the baselines survive changes to the default.
 const MEMO_MB: usize = 256;
 
 /// One graded case.
 ///
 /// `mate_moves` is the published solution length from the corpus, in moves, so
 /// `plies` is `2 * mate_moves - 1`. `pieces` is recorded because density is
-/// the property being sampled for, and a reader otherwise has to count them by
-/// hand to see whether a case belongs here.
+/// the property being sampled for.
 struct Case {
     name: &'static str,
     fen: &'static str,
@@ -66,33 +52,6 @@ impl Case {
 }
 
 /// The graded sample, ordered by cost rather than by depth.
-///
-/// **Depth is graded by cost, not by mate length, because mate length turned
-/// out to be a poor predictor of difficulty.** Screening 8 dense candidates at
-/// each of `#8` through `#12` with a 20 s budget gave:
-///
-/// | mate length | proven within 20 s |
-/// |---|---|
-/// | `#8` | 3 of 8 |
-/// | `#9` | 3 of 8 |
-/// | `#10` | 6 of 8 |
-/// | `#11` | 4 of 8 |
-/// | `#12` | 7 of 8 |
-///
-/// The deepest group was the *easiest*. `m10-a` below proves a 19-ply mate in
-/// 2,333 nodes, while five of eight `#8` positions were still unproven after
-/// 20 s, and three dense `#8` positions elsewhere in the corpus survive 600 s
-/// and 2.1 billion nodes. What drives cost is how forced the lines are, not
-/// how long they run, so ordering this list by node count puts it on the axis
-/// the search is actually optimised against. Mate length is kept as metadata.
-///
-/// Known limitation of the sample: filtering the corpus to at least 16 pieces
-/// admits composed problems rather than practical middlegames — `m10-a` is a
-/// constructed position with a dozen queens, and several others are
-/// blocked-pawn studies. They are legitimate dense deep mates and fine for
-/// measuring search cost, but this is not a sample of positions a game would
-/// reach. If practical middlegame mates are wanted specifically, that needs a
-/// different source; the deep end of `matetrackpv.epd` does not contain many.
 const CASES: &[Case] = &[
     Case {
         name: "m10-a",
@@ -168,7 +127,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "m11-b",
-        fen: "8/1p1p1p2/3P1P2/PP3p2/p4P1p/2p2P1k/P1P3pB/6K1 w - -",
+        fen: "8/1p1p1p2/3P1P2/PP3p2/p4P1p/2c2P1k/P1P3pB/6K1 w - -",
         mate_moves: 11,
         pieces: 19,
         nodes: 10_596_053,
@@ -255,11 +214,8 @@ fn report(case: &Case, o: &Outcome) {
 
 /// Runs every case, reporting all of them before failing on any.
 ///
-/// `benchmark.rs` asserts per case and so stops at the first mismatch. That is
-/// fine for five cases but wrong for a graded suite: after a deliberate search
-/// change every baseline moves at once, and re-measuring them one failure at a
-/// time would take as many runs as there are cases. Collecting first means one
-/// run yields every new number.
+/// Collecting all problems first means one run yields every new number after
+/// a deliberate search change, instead of re-measuring one failure at a time.
 #[test]
 #[ignore]
 fn dense_deep() {
@@ -311,9 +267,7 @@ fn dense_deep() {
 /// Prints measured node counts without asserting them, for re-baselining.
 ///
 /// Run with `cargo test --release --test dense_deep -- --ignored --nocapture
-/// measure_dense_deep`. This exists because the alternative is reading numbers
-/// out of assertion failure messages, which invites transcription errors into
-/// the one place they are hardest to notice.
+/// measure_dense_deep`.
 #[test]
 #[ignore]
 fn measure_dense_deep() {
@@ -351,15 +305,9 @@ fn run_weighted(fen: &str, plies: usize, budget_secs: f64) -> Outcome {
 #[test]
 #[ignore]
 fn measure_weighted_defender() {
-    // Extra cases from benchmark.rs — not in CASES since they have their own suite.
-    // `horizon_moves` sets the search depth to 2*horizon_moves-1 plies.
-    // `has_mate` records the expected outcome: false means the position has no forced
-    // mate within the horizon (the search proves absence, not presence).
     struct Extra { name: &'static str, fen: &'static str, horizon_moves: usize,
                    has_mate: bool, pieces: usize, baseline_nodes: u64, budget_secs: f64 }
     let extras: &[Extra] = &[
-        // No forced mate within 11 plies — both runs return None.  The 450x node
-        // reduction means we prove absence 450x faster, not that we find a mate faster.
         Extra { name: "tactical-11", fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w - - 0 1",
                 horizon_moves: 6, has_mate: false, pieces: 20,
                 baseline_nodes: 12_312_332, budget_secs: 60.0 },
@@ -385,7 +333,7 @@ fn measure_weighted_defender() {
             wtd_dist = w.distance;
         }
         if wtd_nodes.is_empty() { continue; }
-        let nodes = wtd_nodes[0]; // deterministic
+        let nodes = wtd_nodes[0];
         let wall_min = wtd_wall.iter().cloned().fold(f64::INFINITY, f64::min);
         let nr = nodes as f64 / base.nodes as f64;
         let wr = wall_min / base.elapsed.as_secs_f64();
@@ -431,16 +379,11 @@ fn measure_weighted_defender() {
             "{}: weighted distance {:?} != base {:?}",
             e.name, wtd_dist, base_w.distance
         );
-        // `has_mate` is the honest record of what this case proves. tactical-11
-        // has no forced mate within its horizon, so its large speedup is a
-        // faster proof of *absence* — a different claim from finding a mate
-        // sooner, and one an earlier label obscured by implying a mate in 6.
         assert_eq!(
             base_w.distance.is_some(), e.has_mate,
             "{}: expected has_mate={} but the search returned {:?}",
             e.name, e.has_mate, base_w.distance
         );
-        // Guards against silent drift of the figure this case is compared with.
         assert_eq!(
             base_w.nodes, e.baseline_nodes,
             "{}: unweighted node count {} != recorded baseline {}; re-baseline before trusting the ratio",

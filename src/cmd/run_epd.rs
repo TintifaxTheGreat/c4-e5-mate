@@ -27,7 +27,6 @@ struct EntryResult {
 /// that more than offsets the parallelism gain (measured: 8 × 256 MB → 10 s
 /// sys time, 8 × 32 MB → 0.19 s sys time, identical nodes both ways).
 fn make_cache(opts: &EpdOptions, threads: usize) -> PositionCache {
-    // Any valid FEN works — memo_for() depends only on memo_mb, not the board.
     let pos = Position::new("4k3/8/8/8/8/8/8/3RK3 w - - 0 1".to_owned(), 1);
     let total_mb = opts.memo_mb.unwrap_or_else(default_memo_mb);
     let per_worker_mb = (total_mb / threads).max(1);
@@ -131,10 +130,18 @@ fn finish_entry(
     }
 }
 
+/// Runs the EPD mode.
+///
+/// Three phases: filter entries in input order, process positions in input
+/// order (each worker reuses one cache — sound because table entries are
+/// proven facts keyed by Zobrist hash), then emit output in input order and
+/// aggregate counters. With N workers, up to N caches are live concurrently,
+/// so the address-space reservation is N * memo_mb; resident memory is far
+/// less because `alloc_zeroed` + `MADV_HUGEPAGE` only faults pages actually
+/// touched.
 pub(crate) fn run_epd_mode(opts: &EpdOptions) {
     let (entries, parse_errors) = parse_lenient(&opts.content);
 
-    // Phase 1: filter entries in input order, collecting skip counters.
     let mut no_bm = 0usize;
     let mut unsupported_negative = 0usize;
     let mut skipped_deep = 0usize;
@@ -163,12 +170,6 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
 
     let started = time::Instant::now();
 
-    // Phase 2: process positions in input order.
-    // Each worker reuses one cache for all positions it handles — reuse is
-    // sound because table entries are proven facts keyed by Zobrist hash.
-    // With N workers, up to N caches are live concurrently, so the address-
-    // space reservation is N * memo_mb; resident memory is far less because
-    // alloc_zeroed + MADV_HUGEPAGE only faults pages actually touched.
     let results: Vec<EntryResult> = if opts.threads <= 1 {
         let cache = make_cache(opts, 1);
         work.iter().map(|item| process_entry(item, opts, &cache)).collect()
@@ -189,7 +190,6 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
         })
     };
 
-    // Phase 3: emit output in input order, then aggregate counters.
     let mut solved = 0usize;
     let mut failed = 0usize;
     let mut truncated = 0usize;

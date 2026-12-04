@@ -186,9 +186,6 @@ fn run_best_mode(opts: &FenOptions) {
             }
         }
         None if position.was_truncated() => {
-            // No ply count: the deepest completed depth is not tracked by the
-            // driver, so any number here would be invented. Reporting it would
-            // need the driver to expose the last completed depth.
             writeln!(
                 out,
                 "search truncated after {:.1} s; no forced mate proven",
@@ -237,9 +234,6 @@ pub(crate) fn run_fen_mode(opts: &FenOptions) {
     let elapsed = time_start.elapsed();
 
     if truncated {
-        // No ply count: the deepest completed depth is not tracked by the
-        // driver, so any number here would be invented. Reporting it would
-        // need the driver to expose the last completed depth.
         eprintln!(
             "search truncated after {:.1} s; no forced mate proven",
             elapsed.as_secs_f64()

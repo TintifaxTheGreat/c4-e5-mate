@@ -265,17 +265,20 @@ pub fn default_memo_mb() -> usize {
 ///
 /// On platforms without that behaviour this is merely no worse than an
 /// explicit zeroing loop; correctness does not depend on it.
+///
+/// # Safety
+///
+/// `AtomicU64` has the same size, alignment, and in-memory representation as
+/// `u64` (guaranteed by the standard library), so the all-zero bit pattern is
+/// a valid `AtomicU64` with value 0 — matching the empty-slot sentinel
+/// `horizon == 0`. `alloc_zeroed` returns a block of `layout.size()` zeroed
+/// bytes aligned to `align_of::<AtomicU64>()`, which is exactly what
+/// `Vec<AtomicU64>` requires of its buffer, and `layout` was built by
+/// `Layout::array::<AtomicU64>(n)` so it matches the layout `Vec` itself would
+/// use for `n` elements. Length and capacity are both `n`, so the `Vec` owns
+/// the entire block and will free it with the same layout.
 fn zeroed_slots(n: usize) -> Vec<AtomicU64> {
     let layout = std::alloc::Layout::array::<AtomicU64>(n).expect("slot array layout");
-    // SAFETY: `AtomicU64` has the same size, alignment, and in-memory
-    // representation as `u64` (guaranteed by the standard library), so the
-    // all-zero bit pattern is a valid `AtomicU64` with value 0 — matching the
-    // empty-slot sentinel `horizon == 0`. `alloc_zeroed` returns a block of
-    // `layout.size()` zeroed bytes aligned to `align_of::<AtomicU64>()`, which
-    // is exactly what `Vec<AtomicU64>` requires of its buffer, and `layout` was
-    // built by `Layout::array::<AtomicU64>(n)` so it matches the layout `Vec`
-    // itself would use for `n` elements. Length and capacity are both `n`, so
-    // the `Vec` owns the entire block and will free it with the same layout.
     unsafe {
         let ptr = std::alloc::alloc_zeroed(layout) as *mut AtomicU64;
         if ptr.is_null() {
@@ -421,8 +424,6 @@ mod tests {
     fn same(a: Option<Entry>, b: Option<Entry>) -> bool {
         match (a, b) {
             (Some(x), Some(y)) => {
-                // When exact is present, failed_depth is synthesised as exact-1 and
-                // need not match the original value passed to insert.
                 x.exact == y.exact && (x.exact.is_some() || x.failed_depth == y.failed_depth)
             }
             (None, None) => true,
@@ -473,6 +474,8 @@ mod tests {
         assert!(same(t.get(0x1234), None));
     }
 
+    /// Keys use a stride of `2^22` so they share a bucket index but have
+    /// distinct 43-bit tags (`key >> 21`), exercising the collision path.
     #[test]
     fn colliding_keys_both_retrievable_while_bucket_has_room() {
         let t = FixedTable::with_megabytes(1);
@@ -484,8 +487,6 @@ mod tests {
             exact: Some(2),
             failed_depth: 0,
         };
-        // stride must be >= 2^21 so the two keys differ in bit 21+, giving
-        // distinct 43-bit tags (key >> 21) despite matching low bucket-index bits.
         let k1 = 0x1000u64;
         let k2 = 0x1000 + 0x400000u64;
         assert_eq!((k1 as usize) & t.mask, (k2 as usize) & t.mask);
@@ -495,10 +496,11 @@ mod tests {
         assert!(same(t.get(k2), Some(e2)));
     }
 
+    /// Keys use a stride of `2^22` so they share a bucket index but have
+    /// distinct 43-bit tags (`key >> 21`).
     #[test]
     fn deep_entry_evicts_shallow_one() {
         let t = FixedTable::with_megabytes(1);
-        // stride >= 2^21 so each key gets a distinct 43-bit tag (key >> 21).
         let stride = 0x400000u64;
         let base: u64 = 0x1000;
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
@@ -514,7 +516,6 @@ mod tests {
             exact: Some(9),
             failed_depth: 0,
         };
-        // deep_key is a new key beyond the filled bucket.
         let deep_key = base + SLOTS_PER_BUCKET as u64 * stride;
         t.insert(deep_key, deep, 9);
         assert!(same(t.get(deep_key), Some(deep)));
@@ -539,7 +540,6 @@ mod tests {
         for k in &keys {
             t.insert(*k, Entry::default(), 9);
         }
-        // Re-insert base with a shallower horizon — hits the key-match path, no eviction.
         t.insert(base, Entry::default(), 1);
         for k in &keys {
             assert!(same(t.get(*k), Some(Entry::default())));
@@ -558,7 +558,6 @@ mod tests {
         assert_eq!(t.len(), SLOTS_PER_BUCKET);
         t.insert(base, Entry::default(), 2);
         assert_eq!(t.len(), SLOTS_PER_BUCKET);
-        // Re-insert an existing key — len must not grow.
         t.insert(base + 5 * stride, Entry::default(), 9);
         assert_eq!(t.len(), SLOTS_PER_BUCKET);
     }
@@ -594,7 +593,6 @@ mod tests {
             t.insert(*k, near_mate, 8);
         }
 
-        // newcomer is a new key beyond the filled bucket, forcing eviction.
         let newcomer = base + SLOTS_PER_BUCKET as u64 * stride;
         t.insert(newcomer, near_mate, 8);
 
@@ -721,9 +719,6 @@ mod tests {
             return;
         }
         const THP: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
-        // The sysfs file lists every mode and brackets the active one, e.g.
-        // `always [madvise] never`, so the disabled state is the substring
-        // `[never]`, not the bare word `never`, which is always present.
         let Ok(enabled) = std::fs::read_to_string(THP) else {
             println!("SKIP: {THP} not present");
             return;
