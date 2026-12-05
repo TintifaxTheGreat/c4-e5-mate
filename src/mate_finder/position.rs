@@ -53,6 +53,32 @@ const DELAY_DISCOUNT: i32 = 2;
 /// because a single root move can hold most of a depth's work.
 const PROGRESS_PLIES: usize = 2;
 
+/// Horizon covered by the per-ply attacker-killer table that
+/// [`Position::ordered_alpha_moves`] reorders alpha nodes' moves with.
+///
+/// Deliberately independent of `PROGRESS_PLIES` (2), which exists only for the
+/// progress bar. 128 covers `MAX_TABLE_PLY`. A ply at or past this bound
+/// simply gets no killer reordering: [`Position::ordered_alpha_moves`] and
+/// [`Position::record_killer`] both fall back to a no-op past it, so search
+/// correctness never depends on this bound, only on how much of the tree
+/// benefits from the reordering.
+const MAX_KILLER_PLY: usize = 128;
+
+/// Upper bound on legal moves in any position, used to size the fixed-capacity
+/// stack buffers the sequential alpha branch uses to apply attacker-killer
+/// move ordering without a per-node heap allocation. A legal chess position
+/// has at most 218 legal moves, so 256 leaves headroom without meaningfully
+/// growing the stack frame.
+const MAX_LEGAL_MOVES: usize = 256;
+
+/// Filler value for the unused tail of a fixed-capacity move buffer sized to
+/// [`MAX_LEGAL_MOVES`]. `from == to` so it can never equal a real move.
+const KILLER_SENTINEL: Move = Move {
+    from: Square::A1,
+    to: Square::A1,
+    promotion: None,
+};
+
 /// Minimum `remaining` depth before a node is worth splitting. Below this the
 /// subtrees are too small to cover the rayon task overhead (~10 k node floor).
 const SPLIT_MIN_REMAINING: usize = 7;
@@ -99,6 +125,36 @@ pub struct SearchStats {
     pub peak_rss_mb: usize,
 }
 
+/// Last two mate-achieving attacker moves per ply, maintained by
+/// [`Position::record_killer`] and consulted by
+/// [`Position::ordered_alpha_moves`] to reorder each alpha node's move list.
+#[derive(Clone, Copy)]
+struct KillerTable {
+    first: [Option<Move>; MAX_KILLER_PLY],
+    second: [Option<Move>; MAX_KILLER_PLY],
+}
+
+impl KillerTable {
+    /// Returns an empty table.
+    fn new() -> Self {
+        Self {
+            first: [None; MAX_KILLER_PLY],
+            second: [None; MAX_KILLER_PLY],
+        }
+    }
+}
+
+/// Builds one fresh, per-ply set of move buffers for [`Position::move_bufs`].
+/// Only ever called from [`Position::with_board`] and
+/// [`Position::worker_clone`], never per node, so the one-time cost of
+/// filling [`MAX_KILLER_PLY`] buffers with [`KILLER_SENTINEL`] is paid once
+/// per search (or per worker), not once per alpha node.
+fn new_move_bufs() -> Box<[std::cell::RefCell<[Move; MAX_LEGAL_MOVES]>]> {
+    (0..MAX_KILLER_PLY)
+        .map(|_| std::cell::RefCell::new([KILLER_SENTINEL; MAX_LEGAL_MOVES]))
+        .collect()
+}
+
 /// A chess position together with a search depth.
 ///
 /// `max_ply` is the maximum number of plies to search for a forced mate and is
@@ -127,6 +183,24 @@ pub struct Position {
     published_total: [Arc<AtomicU64>; PROGRESS_PLIES],
     peak_entries: Cell<u64>,
     horizon_inserts: [Cell<u64>; HORIZON_BUCKETS],
+    /// Last two mate-achieving attacker moves per ply. Maintained by
+    /// [`Position::record_killer`] and consulted by
+    /// [`Position::ordered_alpha_moves`] to reorder each alpha node's move
+    /// list (newest first). Each worker clone gets its own table (see
+    /// [`Position::worker_clone`]), so this needs no shared mutable state.
+    killers: std::cell::RefCell<KillerTable>,
+    /// One fixed-capacity move buffer per ply below [`MAX_KILLER_PLY`], used
+    /// by [`Position::ordered_alpha_moves`] so the sequential alpha branch
+    /// never initialises a move buffer on the per-node hot path: each buffer
+    /// is filled, sized once per [`Position`] (or worker clone), and reused
+    /// node after node.
+    ///
+    /// One buffer per ply rather than one shared buffer, because the search
+    /// recurses: a node at ply `p` keeps its buffer borrowed for the whole of
+    /// its move loop, including while it recurses into ply `p + 1`, which
+    /// borrows a different buffer. A single shared buffer would make that
+    /// recursive borrow conflict with the outer one.
+    move_bufs: Box<[std::cell::RefCell<[Move; MAX_LEGAL_MOVES]>]>,
     memo_mb: Option<usize>,
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
@@ -213,6 +287,8 @@ impl Position {
             published_nodes: Arc::new(AtomicU64::new(0)),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
+            killers: std::cell::RefCell::new(KillerTable::new()),
+            move_bufs: new_move_bufs(),
             memo_mb: None,
             forced: false,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -400,6 +476,25 @@ impl Position {
         }
     }
 
+    /// Promotes `mv` to the front of the per-ply attacker-killer table for
+    /// `ply`, demoting the previous front entry to the second slot. A no-op
+    /// if `mv` is already the front entry, or if `ply` falls outside the
+    /// table's reach (as with [`UNTRACKED_PLY`]).
+    ///
+    /// Called for every alpha node that proves a mate distance: this is what
+    /// drives the move ordering applied in
+    /// [`Position::ordered_alpha_moves`].
+    fn record_killer(&self, ply: usize, mv: Move) {
+        if ply >= MAX_KILLER_PLY {
+            return;
+        }
+        let mut killers = self.killers.borrow_mut();
+        if killers.first[ply] != Some(mv) {
+            killers.second[ply] = killers.first[ply];
+            killers.first[ply] = Some(mv);
+        }
+    }
+
     /// Creates a worker copy of this `Position` for use in one search task.
     ///
     /// The worker shares all `Arc` fields (`running`, `published_nodes`,
@@ -421,6 +516,8 @@ impl Position {
             published_total: self.published_total.each_ref().map(Arc::clone),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
+            killers: std::cell::RefCell::new(KillerTable::new()),
+            move_bufs: new_move_bufs(),
             memo_mb: self.memo_mb,
             forced: self.forced,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -526,6 +623,124 @@ impl Position {
                 false
             });
         }
+    }
+
+    /// Fills `out` with this alpha node's legal moves, stably partitioned so
+    /// that the per-ply attacker-killer table's entries (if present and
+    /// actually legal here) come first, followed by every other move in its
+    /// original [`Position::for_each_alpha_move`] order. Returns the number
+    /// of moves written.
+    ///
+    /// This is the lowest-risk shape for applying the killer table: moves are
+    /// generated exactly as before and only reordered afterwards, so every
+    /// legality and check-generation guarantee `for_each_alpha_move` already
+    /// provides carries over unchanged, and a killer move that happens to be
+    /// illegal in the current position (common, since it was learned at a
+    /// different sibling node) is simply never promoted.
+    ///
+    /// The reorder is done in place with `rotate_right`, which promotes the
+    /// found element to the front of a sub-slice while preserving the
+    /// relative order of everything it displaces — i.e. a stable partition —
+    /// without a second buffer to partition into. `out` must have at least
+    /// [`MAX_LEGAL_MOVES`] capacity, which always suffices since a legal
+    /// chess position has at most 218 legal moves; its incoming contents are
+    /// irrelevant, since every slot read back is one this call wrote first.
+    /// Callers on the hot path pass a slot of [`Position::move_bufs`] rather
+    /// than a freshly declared array, so this costs no per-node allocation or
+    /// initialisation.
+    fn ordered_alpha_moves(
+        &self,
+        board: &Board,
+        remaining: usize,
+        ply: usize,
+        out: &mut [Move],
+    ) -> usize {
+        let mut count = 0usize;
+        self.for_each_alpha_move(board, remaining, |mv| {
+            out[count] = mv;
+            count += 1;
+        });
+
+        if ply < MAX_KILLER_PLY {
+            let (killer_first, killer_second) = {
+                let killers = self.killers.borrow();
+                (killers.first[ply], killers.second[ply])
+            };
+            let mut front = 0usize;
+            for mv in [killer_first, killer_second].into_iter().flatten() {
+                if let Some(offset) = out[front..count].iter().position(|&m| m == mv) {
+                    out[front..=front + offset].rotate_right(1);
+                    front += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Searches an alpha node's already-ordered `moves`, narrowing the
+    /// horizon as soon as a mate distance is in hand (see
+    /// [`Position::eval_node`]). Returns the node's result together with the
+    /// move that achieved it, present exactly when the result is `Some`, for
+    /// [`Position::record_killer`] to promote.
+    ///
+    /// Factored out of [`Position::eval_node`]'s sequential alpha branch so
+    /// that branch can call it with either [`Position::move_bufs`]'s
+    /// persistent, per-ply buffer (the hot path, `ply < MAX_KILLER_PLY`) or a
+    /// one-off local buffer (the rare `ply >= MAX_KILLER_PLY` case, reached
+    /// only via [`UNTRACKED_PLY`]) without duplicating the search loop.
+    fn search_alpha_children(
+        &self,
+        board: &Board,
+        remaining: usize,
+        ply: usize,
+        cache: &Memo,
+        tracked: bool,
+        moves: &[Move],
+    ) -> (Option<usize>, Option<Move>) {
+        if tracked {
+            self.publish_progress(ply, 0, moves.len() as u64);
+        }
+
+        let mut min_d = usize::MAX;
+        let mut done = 0u64;
+        let mut best_move: Option<Move> = None;
+        for &mv in moves {
+            if tracked {
+                done += 1;
+                self.published_done[ply].store(done, Ordering::Relaxed);
+                for deeper in (ply + 1)..PROGRESS_PLIES {
+                    self.published_total[deeper].store(0, Ordering::Relaxed);
+                }
+            }
+            let mut child = board.clone();
+            child.play_unchecked(mv);
+            if self.forced && child.checkers().is_empty() {
+                continue;
+            }
+            let horizon = if min_d == usize::MAX {
+                remaining - 1
+            } else {
+                min_d.saturating_sub(1)
+            };
+            let timed = self.profile_root && ply == 0;
+            let started = timed.then(Instant::now);
+            let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
+            if let Some(t) = started {
+                self.root_profile.borrow_mut().push((mv, t.elapsed()));
+            }
+            if let Some(d) = outcome {
+                if d < min_d {
+                    min_d = d;
+                    best_move = Some(mv);
+                }
+            }
+        }
+        let result = if min_d == usize::MAX {
+            None
+        } else {
+            Some(min_d + 1)
+        };
+        (result, best_move)
     }
 
     /// Publishes progress at `ply` and invalidates all deeper levels.
@@ -726,6 +941,7 @@ impl Position {
                     self.publish_progress(ply, 0, moves.len() as u64);
                 }
                 let mut min_d = usize::MAX;
+                let mut best_move: Option<Move> = None;
                 if !moves.is_empty() {
                     let first_mv = moves[0];
                     if tracked {
@@ -746,6 +962,7 @@ impl Position {
                         if let Some(d) = outcome {
                             if d < min_d {
                                 min_d = d;
+                                best_move = Some(first_mv);
                             }
                         }
                     }
@@ -765,7 +982,7 @@ impl Position {
                         })
                         .collect();
                     use rayon::prelude::*;
-                    let results: Vec<(Option<usize>, Self)> = tail_work
+                    let results: Vec<(Move, Option<usize>, Self)> = tail_work
                         .into_par_iter()
                         .map(|(mv, child_opt, worker)| {
                             if tracked {
@@ -794,16 +1011,22 @@ impl Position {
                             } else {
                                 None
                             };
-                            (outcome, worker)
+                            (mv, outcome, worker)
                         })
                         .collect();
-                    for (outcome, worker) in results {
+                    for (mv, outcome, worker) in results {
                         self.absorb_stats(&worker);
                         if let Some(d) = outcome {
                             if d < min_d {
                                 min_d = d;
+                                best_move = Some(mv);
                             }
                         }
+                    }
+                }
+                if !self.aborted.get() {
+                    if let Some(mv) = best_move {
+                        self.record_killer(ply, mv);
                     }
                 }
                 if min_d == usize::MAX {
@@ -812,49 +1035,35 @@ impl Position {
                     Some(min_d + 1)
                 }
             } else {
-                let mut min_d = usize::MAX;
-                let mut done = 0u64;
-                let evaluate = |mv: Move| {
-                    if tracked {
-                        done += 1;
-                        self.published_done[ply].store(done, Ordering::Relaxed);
-                        for deeper in (ply + 1)..PROGRESS_PLIES {
-                            self.published_total[deeper].store(0, Ordering::Relaxed);
-                        }
-                    }
-                    let mut child = board.clone();
-                    child.play_unchecked(mv);
-                    if self.forced && child.checkers().is_empty() {
-                        return;
-                    }
-                    let horizon = if min_d == usize::MAX {
-                        remaining - 1
-                    } else {
-                        min_d.saturating_sub(1)
-                    };
-                    let timed = self.profile_root && ply == 0;
-                    let started = timed.then(Instant::now);
-                    let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
-                    if let Some(t) = started {
-                        self.root_profile.borrow_mut().push((mv, t.elapsed()));
-                    }
-                    if let Some(d) = outcome {
-                        if d < min_d {
-                            min_d = d;
-                        }
-                    }
-                };
-                if tracked {
-                    let mut total = 0usize;
-                    self.for_each_alpha_move(board, remaining, |_| total += 1);
-                    self.publish_progress(ply, 0, total as u64);
-                }
-                self.for_each_alpha_move(board, remaining, evaluate);
-                if min_d == usize::MAX {
-                    None
+                let (result, best_move) = if ply < MAX_KILLER_PLY {
+                    let mut buf = self.move_bufs[ply].borrow_mut();
+                    let move_count = self.ordered_alpha_moves(board, remaining, ply, &mut buf[..]);
+                    self.search_alpha_children(
+                        board,
+                        remaining,
+                        ply,
+                        cache,
+                        tracked,
+                        &buf[..move_count],
+                    )
                 } else {
-                    Some(min_d + 1)
+                    let mut local = [KILLER_SENTINEL; MAX_LEGAL_MOVES];
+                    let move_count = self.ordered_alpha_moves(board, remaining, ply, &mut local);
+                    self.search_alpha_children(
+                        board,
+                        remaining,
+                        ply,
+                        cache,
+                        tracked,
+                        &local[..move_count],
+                    )
+                };
+                if !self.aborted.get() {
+                    if let Some(mv) = best_move {
+                        self.record_killer(ply, mv);
+                    }
                 }
+                result
             }
         } else {
             let mut max_d = 0;
