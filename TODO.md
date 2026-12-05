@@ -1,5 +1,5 @@
-* More tests. Concrete gaps rather than a general wish: the 6,417 entries of
-  `matetrackpv.epd` deeper than mate-in-4 are never attempted; PGN output is
+* More tests. Concrete gaps rather than a general wish: the 6,417 corpus entries
+  deeper than mate-in-4 are never attempted; PGN output is
   verified against only two positions; positions where the fifty-move rule
   denies the win are untested and would currently be reported as mates.
 * Bound the transposition table. Memory is the limiting factor: a dense

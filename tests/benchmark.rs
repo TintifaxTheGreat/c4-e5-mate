@@ -193,18 +193,27 @@ fn benchmark_slow() {
     }
 }
 
-/// Gates the 111-entry `#1`-`#4` slice of `matetrackpv.epd` on its node total.
+/// Gates the 111-entry `#1`-`#4` slice of an external mate corpus on its node
+/// total.
 ///
 /// The node total is deterministic, so it is asserted; wall time is only
-/// reported, since machine drift scales every position together. Skips when
-/// the corpus is absent, since it lives outside the repository.
+/// reported, since machine drift scales every position together.
+///
+/// The corpus path comes from `C4E5_CORPUS_EPD` and the file is never vendored,
+/// so this skips cleanly when the variable is unset or the file is missing. It
+/// used to hard-code one machine's absolute path, which skipped silently
+/// everywhere else and so asserted nothing at all.
 #[test]
 #[ignore]
 fn corpus_111() {
-    const CORPUS: &str = "/home/eugen/work/python/matetrack/matetrackpv.epd";
-    let path = std::path::Path::new(CORPUS);
+    let Some(corpus) = std::env::var_os("C4E5_CORPUS_EPD") else {
+        println!("SKIP: C4E5_CORPUS_EPD is unset; set it to an EPD file of `FEN bm #N;` lines");
+        return;
+    };
+    let corpus = std::path::PathBuf::from(corpus);
+    let path = corpus.as_path();
     if !path.exists() {
-        println!("SKIP: corpus not found at {CORPUS}");
+        println!("SKIP: corpus not found at {}", path.display());
         return;
     }
     let entries = parse_file(path).expect("parse corpus");

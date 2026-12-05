@@ -1,7 +1,8 @@
 //! Asserts node counts for dense positions with mates from 15 plies up.
 //!
-//! Positions come from `matetrackpv.epd`, filtered to at least 16 pieces so
-//! they are genuinely dense rather than endgames that happen to be deep. The
+//! Positions are drawn from an external mate corpus, filtered to at least 16
+//! pieces so they are genuinely dense rather than endgames that happen to be
+//! deep — see `plans/` for which corpus and how the sample was taken. The
 //! cases are a graded sample, ordered by cost rather than by mate length,
 //! because mate length is a poor predictor of difficulty: what drives cost is
 //! how forced the lines are, not how long they run.

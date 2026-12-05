@@ -320,7 +320,7 @@ Position type matters more than depth: the sparse endgame reaches 15 plies in
 Throughput runs at roughly **4 million nodes per second** on this machine, which
 is a more stable predictor than any per-depth extrapolation.
 
-The 111-entry mate-in-1-to-4 slice of `matetrackpv.epd` solves in **1.39 s**,
+The 111-entry mate-in-1-to-4 corpus slice solves in **1.39 s**,
 all 111 found, 3,814,805 nodes at about 2.8M nodes/s.
 
 ## Limitations
@@ -431,10 +431,10 @@ case exceeds half its budget, so budgets cannot silently drift too tight.
 
 ### Corpus
 
-The 111-entry `#1`–`#4` slice of `matetrackpv.epd` is asserted at 3,790,932
-nodes with 111/111 solved. It lives outside the repository, at
-`/home/eugen/work/python/matetrack/`, so the test skips rather than fails when
-it is absent.
+The 111-entry `#1`–`#4` corpus slice is asserted at 3,790,932 nodes with
+111/111 solved. The corpus is never vendored; point `C4E5_CORPUS_EPD` at an EPD
+file of `FEN bm #N;` lines to enable it. The test skips rather than fails when
+the variable is unset or the file is absent.
 
 ## License
 

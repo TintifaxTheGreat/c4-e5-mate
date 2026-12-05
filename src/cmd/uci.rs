@@ -26,7 +26,36 @@ const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
 const HASH_MIN_MB: usize = 1;
 
 /// Maximum transposition table size in megabytes accepted from a GUI.
-const HASH_MAX_MB: usize = 1024;
+///
+/// Raised from 1024 on 2026-12-05, to 16 GB, which is what GUIs in use here
+/// already offer. A tablebase-confirmed mate in 19 needed 889 MB, which fit
+/// inside the old 1024 MB ceiling with only 15% to spare, so it was one step
+/// away from making deep endgames unprovable over UCI.
+///
+/// A high ceiling is **not** free, so it is offered rather than recommended.
+/// Resident memory tracks the size declared, not the slots used. Measured on a
+/// 7,435-node search that fills 4,231 entries:
+///
+/// ```text
+/// declared     peak RSS   setup
+///   256 MB      257 MB    0.02 s
+///  1024 MB     1024 MB    0.08 s
+///  4096 MB     3606 MB    0.30 s
+/// 16384 MB     6588 MB    0.55 s
+/// ```
+///
+/// So choosing 16 GB costs about 6.5 GB and half a second before any useful
+/// work, even on a position that needs a few thousand entries. Over-sizing is
+/// the caller's informed choice; `default_memo_mb()` stays at 256 for that
+/// reason, and nothing here clamps against available RAM.
+///
+/// Growing it is also safe for correctness: the bucket index takes the low bits
+/// of the key and the tag the top 43, so a wider index only strengthens the
+/// false-hit argument in `memo`'s `Slot` docs.
+///
+/// The CLI's `--memo-mb` has never had a cap, so this removes an asymmetry
+/// between the two front ends rather than introducing a new risk.
+const HASH_MAX_MB: usize = 16384;
 
 /// Maximum number of principal variations accepted from a GUI.
 const MULTIPV_MAX: usize = 218;
@@ -475,8 +504,20 @@ impl Uci {
 
     /// Declares the options a GUI may set.
     ///
-    /// Hash is capped at 1024 MB: 1 MB handles extreme edge cases; 1024 MB
-    /// was measured and gains nothing over the default on any tested position.
+    /// A large `Hash` can be the difference between a proof and no answer at
+    /// all, so the ceiling is generous. On `k7/1r6/K7/B7/8/8/8/2R5 w - -`
+    /// (mate in 19, tablebase-confirmed) the proof needs 116,541,824 entries,
+    /// i.e. 889 MB of 8-byte slots. At the 256 MB default the table is 3.47x
+    /// oversubscribed and the search thrashes: over 100 minutes without an
+    /// answer, against 133 seconds once the table fits. Too small is unbounded,
+    /// while too large merely wastes memory.
+    ///
+    /// The floor is 1 MB, which only costs time: correctness does not depend on
+    /// table size. Note, though, that the proof in `memo`'s `Slot` docs — that
+    /// index and tag together reconstruct the whole key, so false hits are
+    /// impossible — needs at least 2^21 buckets, i.e. 128 MB. Below that the
+    /// guarantee weakens to a 2^-43 probability per comparison rather than
+    /// zero, which is why the default never goes under 128 MB.
     fn send_options(&self) {
         self.send_string(&format!(
             "option name Hash type spin default {} min {HASH_MIN_MB} max {HASH_MAX_MB}",
