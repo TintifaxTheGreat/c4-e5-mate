@@ -306,6 +306,40 @@ fn stop_during_infinite_returns_one_bestmove() {
     );
 }
 
+/// Pins a reproducible crash where `stop` sent while a `go mate N` search is
+/// past its first few iterative-deepening depths made the engine panic
+/// inside PV reconstruction (`a node with a distance always has a following
+/// child`) instead of replying with `bestmove`. `panic = "abort"` is set in
+/// `[profile.release]`, so that panic killed the whole process rather than
+/// just the search thread, which is fatal for any UCI GUI pressing Stop.
+#[test]
+fn stop_mid_mate_search_replies_with_bestmove_and_keeps_the_process_alive() {
+    let mut s = Session::new();
+    s.send("position fen 8/8/1R2p3/1B2P3/2N1P3/3pN1R1/3P1ppp/3K2kb w - -");
+    s.send("go mate 8");
+    let searching = s.read_until("info depth 13", SEARCH_TIMEOUT);
+    s.send("stop");
+    let rest = s.read_until("bestmove", SEARCH_TIMEOUT);
+
+    assert!(
+        s.child
+            .as_mut()
+            .expect("child still owned by the session")
+            .try_wait()
+            .expect("try_wait")
+            .is_none(),
+        "the engine process must still be alive after `stop`"
+    );
+
+    let all: Vec<String> = searching.into_iter().chain(rest).collect();
+    let bestmove_count = all.iter().filter(|l| l.starts_with("bestmove")).count();
+    assert_eq!(
+        bestmove_count, 1,
+        "expected exactly one bestmove line; got {all:?}"
+    );
+    s.quit();
+}
+
 #[test]
 fn isready_answers_during_a_search() {
     let mut s = Session::new();

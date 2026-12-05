@@ -431,19 +431,26 @@ impl Uci {
                         let first_uci = format!("{}", util::display_uci_move(&board, first_pv[0]));
                         write_uci_line(&format!("bestmove {first_uci}"));
                     } else {
+                        write_unresolved_or(&position, || {
+                            write_uci_line(&format!(
+                                "info string search truncated after {elapsed_ms} ms; no proof either way"
+                            ));
+                        });
                         write_uci_line("bestmove 0000");
                     }
                 }
                 None => {
-                    if position.was_truncated() {
-                        write_uci_line(&format!(
-                            "info string search truncated after {elapsed_ms} ms; no proof either way"
-                        ));
-                    } else {
-                        write_uci_line(&format!(
-                            "info string no forced mate within {max_ply} plies"
-                        ));
-                    }
+                    write_unresolved_or(&position, || {
+                        if position.was_truncated() {
+                            write_uci_line(&format!(
+                                "info string search truncated after {elapsed_ms} ms; no proof either way"
+                            ));
+                        } else {
+                            write_uci_line(&format!(
+                                "info string no forced mate within {max_ply} plies"
+                            ));
+                        }
+                    });
                     write_uci_line("bestmove 0000");
                 }
             }
@@ -554,6 +561,26 @@ impl Uci {
     fn send_string(&self, s: &str) {
         write_uci_line(s);
         info!("|   {s}");
+    }
+}
+
+/// Writes an `info string` naming the mate distance a search proved but
+/// could not recover a line for, or runs `fallback` when nothing was proven.
+///
+/// `bestmove 0000` is taken from `pv[0]` of a reconstructed line, so a
+/// reconstruction that ran out of its budget leaves nothing to take that
+/// move from; without this, a GUI would see the same output as "no forced
+/// mate exists", which is a different and stronger claim than "one exists
+/// but could not be read back out in time".
+fn write_unresolved_or(position: &Position, fallback: impl FnOnce()) {
+    match position.unresolved_proof() {
+        Some(distance) => {
+            let mate_n = distance.div_ceil(2);
+            write_uci_line(&format!(
+                "info string proof found (mate in {mate_n}) but the line could not be reconstructed in time"
+            ));
+        }
+        None => fallback(),
     }
 }
 

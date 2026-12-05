@@ -25,6 +25,24 @@ pub(crate) const UNTRACKED_PLY: usize = usize::MAX / 2;
 /// nodes per second this publishes often enough to look continuous.
 const NODE_PUBLISH_INTERVAL: u64 = 65_536;
 
+/// Wall-clock budget given to PV/root-move reconstruction after a mate
+/// distance has already been proven but `stop` (or an expired search
+/// deadline) left the memo with gaps on the proof line.
+///
+/// Reconstruction re-derives a missing entry with a fresh, unbounded
+/// sub-search, and that cost is not small: measured on the engine's own
+/// `go mate 8` repro FEN with a `stop` landing mid-reconstruction, a 256 MB
+/// table (the UCI default) reconstructs in 22 ms, but a 1/4/16 MB table —
+/// with more eviction churn, non-monotonically with size — took 4.5 s,
+/// 25.1 s and 8.1 s respectively. A UCI GUI waiting on `bestmove` after
+/// `stop` will read any of those last three as a hung engine. 300 ms keeps
+/// over an order of magnitude of headroom above the default-table case while
+/// being short enough that the small-table cases still fall back promptly
+/// instead of hanging; there is no dial that makes every table size finish
+/// inside a "prompt" budget, so this gives up completeness in that case
+/// (see [`Position::unresolved_proof`]) rather than correctness or liveness.
+const RECONSTRUCTION_BUDGET: Duration = Duration::from_millis(300);
+
 /// Divisor applied to a defender reply's score when the reply sets up a check
 /// for the next ply. A lower score is searched first, so the discount promotes
 /// replies that constrain the attacker. Set to 1 to disable the term.
@@ -135,6 +153,18 @@ pub struct Position {
     /// Distinct from `running` being false: a deadline that expires after the
     /// search has already finished truncates nothing.
     aborted: Cell<bool>,
+    /// Wall-clock deadline for PV/root-move reconstruction, set by
+    /// [`Position::resume_for_reconstruction`] and checked in place of
+    /// `deadline` once reconstruction is under way. See that method and
+    /// [`RECONSTRUCTION_BUDGET`] for why reconstruction needs its own bound
+    /// rather than reusing `deadline` or running unbounded.
+    reconstruction_deadline: Cell<Option<Instant>>,
+    /// Set by [`Position::principal_variation_impl`] and
+    /// [`Position::best_moves_with_progress`] when a mate distance was
+    /// proven but [`RECONSTRUCTION_BUDGET`] ran out before a line could be
+    /// recovered from it, so a caller that only sees `None`/an empty move
+    /// list back can still report the distance it does know.
+    unresolved_proof: Cell<Option<usize>>,
 }
 
 impl Position {
@@ -191,6 +221,8 @@ impl Position {
             running: Arc::new(AtomicBool::new(true)),
             deadline: None,
             aborted: Cell::new(false),
+            reconstruction_deadline: Cell::new(None),
+            unresolved_proof: Cell::new(None),
         }
     }
 
@@ -236,6 +268,75 @@ impl Position {
     /// absence of a mate; it may still have proven one at a completed depth.
     pub fn was_truncated(&self) -> bool {
         self.aborted.get()
+    }
+
+    /// Re-arms the shared stop flag after a search that was genuinely
+    /// stopped externally has nonetheless proven a mate distance, so that PV
+    /// and root-move reconstruction can re-derive any memo entry the search
+    /// evicted along the way, under a fresh [`RECONSTRUCTION_BUDGET`] clock
+    /// that bounds how long that is allowed to take.
+    ///
+    /// A no-op unless [`Position::was_truncated`] is already true. A search
+    /// that ran to completion never touched `running`, so it already has
+    /// the unbounded re-derivation fallback a non-aborted search has always
+    /// had (a cache miss just calls `eval_node` fresh); arming a budget on
+    /// top of that would do nothing but impose an artificial cutoff on
+    /// ordinary enumeration that happens to run long, which is a real
+    /// regression this method caused once and must not cause again: calling
+    /// it unconditionally made `best_moves_with_progress`'s root-move
+    /// enumeration — the CLI's default `best` output and UCI's `MultiPV`
+    /// path — report a false truncation on any position whose enumeration
+    /// alone exceeded 300 ms, because the budget expired mid-enumeration and
+    /// the next `eval_node` call set `aborted` from a `running` that this
+    /// method itself, not an external `stop`, had turned off.
+    ///
+    /// A `stop` (or an expired deadline) that fires while the search is
+    /// examining an unrelated sibling does not undo an already-confirmed
+    /// proof: everything the proof depended on was inserted into the memo
+    /// before the flag went false. But the same flag going false also blocks
+    /// every *subsequent* `eval_node` call, including the read-only replay
+    /// reconstruction performs to recover an entry the memo's horizon-based
+    /// eviction has since overwritten.
+    ///
+    /// The re-derivation this unlocks is a fresh, unbounded sub-search, so it
+    /// needs its own bound rather than inheriting `deadline`: `deadline` is
+    /// often already long past — that is why reconstruction is needed at
+    /// all — and letting a past deadline govern reconstruction would make it
+    /// fail before doing any work. `reconstruction_deadline` takes priority
+    /// over `deadline` in [`Position::eval_node`] for exactly this reason,
+    /// and callers must clear it with
+    /// [`Position::stop_reconstruction`] once reconstruction ends so it
+    /// cannot outlive the call that armed it.
+    fn resume_for_reconstruction(&self) {
+        if !self.aborted.get() {
+            return;
+        }
+        self.running.store(true, Ordering::Relaxed);
+        self.reconstruction_deadline
+            .set(Some(Instant::now() + RECONSTRUCTION_BUDGET));
+    }
+
+    /// Clears the reconstruction budget armed by
+    /// [`Position::resume_for_reconstruction`], so a deadline scoped to one
+    /// reconstruction attempt cannot govern anything that runs on this
+    /// `Position` afterwards (another `eval_node` call made directly, or a
+    /// later reconstruction attempt that should get its own fresh budget).
+    /// A no-op if no budget was armed.
+    fn stop_reconstruction(&self) {
+        self.reconstruction_deadline.set(None);
+    }
+
+    /// The mate distance proven by the most recent search, when the line
+    /// achieving it could not be recovered inside [`RECONSTRUCTION_BUDGET`].
+    ///
+    /// `None` in every other case: no search has run, the search found no
+    /// mate, or reconstruction succeeded and the real answer already carries
+    /// the distance. Exists so a caller that only sees `None` (from
+    /// [`Position::principal_variation`]) or an empty move list (from
+    /// [`Position::best_moves`]) can still report that a mate *was* proven,
+    /// rather than looking indistinguishable from "no forced mate at all".
+    pub fn unresolved_proof(&self) -> Option<usize> {
+        self.unresolved_proof.get()
     }
 
     /// Sets the number of threads used to evaluate root moves in `best_moves`.
@@ -328,6 +429,8 @@ impl Position {
             running: Arc::clone(&self.running),
             deadline: self.deadline,
             aborted: Cell::new(false),
+            reconstruction_deadline: Cell::new(self.reconstruction_deadline.get()),
+            unresolved_proof: Cell::new(None),
         }
     }
 
@@ -528,6 +631,17 @@ impl Position {
     /// never a wrong answer, whereas inserting would record a false
     /// `failed_depth` for a node abandoned mid-search.
     ///
+    /// `reconstruction_deadline`, when set, takes priority over `deadline`
+    /// in the periodic expiry check below, and `deadline` is otherwise only
+    /// consulted while the search has not yet been aborted. This matters for
+    /// PV/root-move reconstruction, which deliberately re-arms `running`
+    /// after a proven result so it can re-derive memo entries evicted during
+    /// the search (see [`Position::resume_for_reconstruction`]): `deadline`
+    /// is frequently already in the past at that point — that is often why
+    /// reconstruction is needed at all — so consulting it instead of
+    /// `reconstruction_deadline` would flip `running` back off before
+    /// reconstruction could do any work.
+    ///
     /// In forced mode an alpha node considers only checking moves. The
     /// `check_masks` superset is used as a cheap prefilter: any check the side
     /// to move can give has its destination in `dests` or its source in
@@ -573,9 +687,15 @@ impl Position {
         self.nodes.set(nodes);
         if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
             self.published_nodes.store(nodes, Ordering::Relaxed);
-            if let Some(deadline) = self.deadline {
+            if let Some(deadline) = self.reconstruction_deadline.get() {
                 if Instant::now() >= deadline {
                     self.running.store(false, Ordering::Relaxed);
+                }
+            } else if !self.aborted.get() {
+                if let Some(deadline) = self.deadline {
+                    if Instant::now() >= deadline {
+                        self.running.store(false, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -1019,7 +1139,13 @@ impl Position {
             None => self.search_distance_with_progress(&cache, None),
         };
         let root_distance = root_distance?;
-        self.walk_pv(&cache, &self.board, root_distance, true)
+        self.resume_for_reconstruction();
+        let pv = self.walk_pv(&cache, &self.board, root_distance, true);
+        self.stop_reconstruction();
+        if pv.is_none() {
+            self.unresolved_proof.set(Some(root_distance));
+        }
+        pv
     }
 
     /// The principal variation beginning with `first`, or `None` if that move
@@ -1035,28 +1161,51 @@ impl Position {
     pub fn principal_variation_from(&self, first: Move) -> Option<Vec<Move>> {
         let cache = self.memo_for();
         let root_distance = self.search_distance_with_progress(&cache, None)?;
+        self.resume_for_reconstruction();
         let mut child = self.board.clone();
         child.play_unchecked(first);
-        if self.forced && child.checkers().is_empty() {
-            return None;
-        }
-        let memoised = cache
-            .get(child.hash())
-            .and_then(|entry| entry.exact)
-            .map(|exact| exact as usize);
-        let value = match memoised {
-            Some(v) => Some(v),
-            None => self.eval_node(&child, false, root_distance - 1, &cache, UNTRACKED_PLY),
+        let result = if self.forced && child.checkers().is_empty() {
+            None
+        } else {
+            let memoised = cache
+                .get(child.hash())
+                .and_then(|entry| entry.exact)
+                .map(|exact| exact as usize);
+            let value = match memoised {
+                Some(v) => Some(v),
+                None => self.eval_node(&child, false, root_distance - 1, &cache, UNTRACKED_PLY),
+            };
+            if value != Some(root_distance - 1) {
+                None
+            } else {
+                let mut line = vec![first];
+                match self.walk_pv(&cache, &child, root_distance - 1, false) {
+                    Some(rest) => {
+                        line.extend(rest);
+                        Some(line)
+                    }
+                    None => None,
+                }
+            }
         };
-        if value != Some(root_distance - 1) {
-            return None;
-        }
-        let mut line = vec![first];
-        let rest = self.walk_pv(&cache, &child, root_distance - 1, false)?;
-        line.extend(rest);
-        Some(line)
+        self.stop_reconstruction();
+        result
     }
 
+    /// Replays a proven distance move by move, re-deriving each child's exact
+    /// value from `cache`, falling back to a fresh [`Position::eval_node`]
+    /// call on a cache miss.
+    ///
+    /// Returns `None` if no child carrying the expected distance can be
+    /// found at some node along the way. This is not a contradiction worth
+    /// crashing over: the memo is a fixed-size cache with horizon-based
+    /// eviction, so a child entry can legitimately be absent even after a
+    /// fully completed, never-stopped search — a later insert for an
+    /// unrelated position can overwrite the bucket that held it. `panic =
+    /// "abort"` is set in this crate's release profile, so treating that
+    /// absence as an invariant violation (as this function used to, via an
+    /// `expect`) would kill the whole process over a cache-sizing artifact
+    /// rather than just failing to produce a line.
     fn walk_pv(
         &self,
         cache: &Memo,
@@ -1122,8 +1271,7 @@ impl Position {
                     false
                 });
             }
-            let (mv, child, value) =
-                chosen.expect("a node with a distance always has a following child");
+            let (mv, child, value) = chosen?;
             line.push(mv);
             board = child;
             distance = value;
@@ -1197,6 +1345,7 @@ impl Position {
     ) -> Option<(usize, Vec<Move>)> {
         let cache = Arc::new(self.memo_for());
         let root_distance = self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
+        self.resume_for_reconstruction();
 
         let mut work: Vec<(Move, Self)> = Vec::new();
         if self.forced {
@@ -1246,6 +1395,10 @@ impl Position {
                 best.push(mv);
             }
             self.absorb_stats(&worker);
+        }
+        self.stop_reconstruction();
+        if best.is_empty() {
+            self.unresolved_proof.set(Some(root_distance));
         }
         Some((root_distance, best))
     }
@@ -1786,6 +1939,73 @@ mod tests {
         let _ = truncated.mate_distance();
         let clean = Position::new(fen.to_string(), 5);
         assert_eq!(clean.mate_distance(), Some(3), "mate in 2 is 3 plies");
+    }
+
+    /// Regression pin for a false "search truncated" report on a search that
+    /// was never stopped. `resume_for_reconstruction` once ran unconditionally
+    /// after every successful search, arming `reconstruction_deadline` before
+    /// `best_moves_with_progress`'s root-move enumeration; on any position
+    /// whose enumeration alone outran `RECONSTRUCTION_BUDGET`, the budget
+    /// expired mid-enumeration and the next `eval_node` call set `aborted`
+    /// from a `running` the budget itself had turned off, not an external
+    /// `stop`. A non-aborted search must leave `reconstruction_deadline`
+    /// untouched: it already has the unbounded re-derivation fallback a
+    /// non-aborted search has always had, and arming a budget on top of that
+    /// can only turn a slow-but-correct answer into a false truncation.
+    #[test]
+    fn resume_for_reconstruction_is_a_noop_for_a_search_that_completed_normally() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let _ = p.mate_distance();
+        assert!(!p.was_truncated());
+        p.resume_for_reconstruction();
+        assert!(
+            p.reconstruction_deadline.get().is_none(),
+            "a non-aborted search must not arm a reconstruction budget"
+        );
+    }
+
+    /// The other half of the gate: a search that genuinely was stopped
+    /// externally must still get its budget armed, so PV reconstruction can
+    /// re-derive evicted memo entries; and once reconstruction is done,
+    /// `stop_reconstruction` must clear the budget so it cannot govern
+    /// anything that runs on the same `Position` afterwards.
+    #[test]
+    fn resume_for_reconstruction_arms_only_after_a_genuine_stop_and_disarms_after() {
+        let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
+        let flag = Arc::new(AtomicBool::new(false));
+        let p = Position::new(fen.to_string(), 13).with_stop_flag(flag);
+        let _ = p.mate_distance();
+        assert!(p.was_truncated());
+
+        p.resume_for_reconstruction();
+        assert!(
+            p.reconstruction_deadline.get().is_some(),
+            "a genuinely stopped search must have its budget armed"
+        );
+
+        p.stop_reconstruction();
+        assert!(
+            p.reconstruction_deadline.get().is_none(),
+            "the budget must not outlive the reconstruction attempt that armed it"
+        );
+    }
+
+    /// Deterministic pin for the graceful bail `walk_pv` must take when PV
+    /// reconstruction cannot consult the memo, rather than racing a real
+    /// `RECONSTRUCTION_BUDGET` expiry: `running` false (the state the budget
+    /// leaves behind once it expires) plus a cache with no entries for this
+    /// walk reproduces exactly what an expired budget looks like to
+    /// `pv_child`, on a position with a real, independently-verified mate.
+    /// `walk_pv` must return `None`, never panic — the `expect` this
+    /// replaced would have aborted the whole process here, because
+    /// `panic = "abort"` is set in `[profile.release]`.
+    #[test]
+    fn walk_pv_returns_none_instead_of_panicking_when_the_memo_cannot_be_consulted() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let root_distance = p.mate_distance().expect("forced mate");
+        p.running.store(false, Ordering::Relaxed);
+        let empty_cache = p.memo_for();
+        assert_eq!(p.walk_pv(&empty_cache, &p.board, root_distance, true), None);
     }
 
     #[test]
