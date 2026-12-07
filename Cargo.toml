@@ -1,6 +1,6 @@
 [package]
 name = "c4-e5-mate"
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Eugen Lindorfer"]
 edition = "2024"
 description = "A hess mate finder (UCI interface) with Graphviz DOT and PGN export, built on cozy-chess."
