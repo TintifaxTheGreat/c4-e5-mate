@@ -136,8 +136,8 @@ fn thp_available() -> bool {
 }
 
 /// The table size used when `--memo-mb` is not given: 256 MB, reduced to
-/// [`DEFAULT_MEMO_MB_NO_THP`] without huge pages, capped at 40% of
-/// available memory, with a floor of [`DEFAULT_MEMO_FLOOR_MB`]. Chosen to
+/// `DEFAULT_MEMO_MB_NO_THP` without huge pages, capped at 40% of
+/// available memory, with a floor of `DEFAULT_MEMO_FLOOR_MB`. Chosen to
 /// be machine-independent rather than derived from cache size, which
 /// varies widely across hardware and predicts nothing about what a search needs.
 pub fn default_memo_mb() -> usize {

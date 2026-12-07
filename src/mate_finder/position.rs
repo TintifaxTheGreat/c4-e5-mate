@@ -285,7 +285,7 @@ impl Position {
     }
 
     /// The mate distance proven by the most recent search, when the line
-    /// achieving it could not be recovered inside [`RECONSTRUCTION_BUDGET`].
+    /// achieving it could not be recovered inside `RECONSTRUCTION_BUDGET`.
     ///
     /// `None` otherwise: no search ran, no mate was found, or reconstruction
     /// succeeded and the real answer already carries the distance.
@@ -950,7 +950,7 @@ impl Position {
         self.distance_with(&cache)
     }
 
-    /// Like [`mate_distance`] but searches using `cache` instead of allocating
+    /// Like [`Position::mate_distance`] but searches using `cache` instead of allocating
     /// a fresh one. Reusing a cache across positions is sound: entries are
     /// proven facts keyed by Zobrist hash and remain valid for any board that
     /// reaches the same position.
@@ -958,7 +958,7 @@ impl Position {
         self.distance_with(&cache.0)
     }
 
-    /// Like [`check_line`] but uses `cache` instead of allocating a fresh one.
+    /// Like [`Position::check_line`] but uses `cache` instead of allocating a fresh one.
     pub fn check_line_cached(
         &self,
         moves: &[Move],
@@ -1483,7 +1483,7 @@ pub struct PositionCache(FixedTable);
 impl Position {
     /// Allocates a fresh cache sized to this position's `--memo-mb` setting.
     /// Reuse it across positions on the same thread via
-    /// [`mate_distance_cached`] or [`check_line_cached`].
+    /// [`Position::mate_distance_cached`] or [`Position::check_line_cached`].
     pub fn new_cache(&self) -> PositionCache {
         PositionCache(self.memo_for())
     }
