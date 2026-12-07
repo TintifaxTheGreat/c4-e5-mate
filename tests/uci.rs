@@ -1,9 +1,8 @@
 //! UCI integration tests that drive the real binary over piped stdin/stdout.
 //!
-//! These feed actual command strings to the production UCI loop, catching
-//! defects that unit tests which re-implement the parsing cannot: a `moves`
-//! token silently dropped by the FEN-field loop, and an even depth falling
-//! through to a time budget.
+//! These catch defects that unit tests re-implementing the parsing cannot:
+//! a `moves` token silently dropped by the FEN-field loop, and an even
+//! depth falling through to a time budget.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
@@ -65,12 +64,8 @@ impl Session {
     }
 
     /// Reads lines until one contains `needle`, returning everything read.
-    ///
-    /// # Panics
-    ///
-    /// With the lines seen so far if `timeout` elapses first: a hang must fail
-    /// loudly rather than block the suite forever, because the test harness
-    /// has no per-test timeout.
+    /// Panics with the lines seen so far if `timeout` elapses first: a hang
+    /// must fail loudly, since the test harness has no per-test timeout.
     fn read_until(&mut self, needle: &str, timeout: Duration) -> Vec<String> {
         let deadline = Instant::now() + timeout;
         let mut lines = Vec::new();
@@ -306,12 +301,10 @@ fn stop_during_infinite_returns_one_bestmove() {
     );
 }
 
-/// Pins a reproducible crash where `stop` sent while a `go mate N` search is
-/// past its first few iterative-deepening depths made the engine panic
-/// inside PV reconstruction (`a node with a distance always has a following
-/// child`) instead of replying with `bestmove`. `panic = "abort"` is set in
-/// `[profile.release]`, so that panic killed the whole process rather than
-/// just the search thread, which is fatal for any UCI GUI pressing Stop.
+/// Pins a reproducible crash: `stop` during a `go mate N` search once
+/// panicked inside PV reconstruction instead of replying `bestmove`.
+/// `panic = "abort"` made that kill the whole process — fatal for any
+/// UCI GUI pressing Stop.
 #[test]
 fn stop_mid_mate_search_replies_with_bestmove_and_keeps_the_process_alive() {
     let mut s = Session::new();
@@ -398,5 +391,40 @@ fn invalid_fen_is_reported_and_does_not_crash() {
     assert!(
         ready.iter().any(|l| l == "readyok"),
         "engine must still answer isready; got {ready:?}"
+    );
+}
+
+/// Pins the illegal-move fix: `play_unchecked` on an unvalidated move used to
+/// either panic (`e2e4 e7e5 e2e4`, no piece left on `e2`) or silently corrupt
+/// the board (`a1a8`, blocked by the rook's own pawn); both must now report.
+#[test]
+fn illegal_move_is_reported_and_does_not_crash_or_corrupt() {
+    let mut s = Session::new();
+
+    s.send("position startpos moves e2e4 e7e5 e2e4");
+    let lines = s.read_until("info string illegal move", HANDSHAKE_TIMEOUT);
+    s.send("isready");
+    let ready = s.read_until("readyok", HANDSHAKE_TIMEOUT);
+    assert!(
+        lines.iter().any(|l| l.contains("illegal move")),
+        "expected an `info string illegal move` line for e2e4 e7e5 e2e4; got {lines:?}"
+    );
+    assert!(
+        ready.iter().any(|l| l == "readyok"),
+        "engine must still answer isready after a no-piece illegal move; got {ready:?}"
+    );
+
+    s.send("position startpos moves a1a8");
+    let lines = s.read_until("info string illegal move", HANDSHAKE_TIMEOUT);
+    s.send("isready");
+    let ready = s.read_until("readyok", HANDSHAKE_TIMEOUT);
+    s.quit();
+    assert!(
+        lines.iter().any(|l| l.contains("illegal move")),
+        "expected an `info string illegal move` line for a1a8; got {lines:?}"
+    );
+    assert!(
+        ready.iter().any(|l| l == "readyok"),
+        "engine must still answer isready after a blocked illegal move; got {ready:?}"
     );
 }

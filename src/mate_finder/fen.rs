@@ -1,9 +1,7 @@
 //! FEN normalisation: pads a FEN with missing trailing fields into the
-//! six-field form that `cozy_chess::Board::from_str` requires.
-//!
-//! Fields are padded by position, never by inspecting content. Castling is
-//! inferred from piece placement (maximal rights); en passant defaults to `-`;
-//! halfmove and fullmove default to `0` and `1`.
+//! six-field form `cozy_chess::Board::from_str` requires. Fields are
+//! padded by position: castling inferred from piece placement (maximal
+//! rights), en passant defaults to `-`, halfmove/fullmove to `0`/`1`.
 
 use std::error::Error;
 use std::fmt;
@@ -26,12 +24,10 @@ impl fmt::Display for FenError {
 
 impl Error for FenError {}
 
-/// Normalises a FEN that may omit trailing fields into the six-field form.
-///
-/// Fewer than two fields is an error; more than six is an error. A six-field
-/// input is returned byte-identical. The result is validated with
-/// `Board::from_str`; a parse failure is returned as a `FenError` rather than
-/// retried with a different castling value.
+/// Normalises a FEN that may omit trailing fields into the six-field
+/// form. Fewer than two fields or more than six is an error. The result
+/// is validated with `Board::from_str`, returned as a `FenError` on
+/// failure rather than retried with a different castling value.
 pub fn normalise(input: &str) -> Result<String, FenError> {
     let fields: Vec<&str> = input.split_whitespace().collect();
     if fields.len() < 2 {

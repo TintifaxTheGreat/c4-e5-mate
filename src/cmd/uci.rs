@@ -1,72 +1,18 @@
+use super::constants::{
+    HASH_MAX_MB, HASH_MIN_MB, MULTIPV_MAX, THREADS_MAX, UCI_DEFAULT_MOVETIME_MS,
+    UCI_TIME_BOUNDED_PLY,
+};
 use c4_e5_mate::mate_finder::constants::{DEFAULT_MAX_PLY, MAX_TABLE_PLY};
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::{Position, ProgressEvent};
-use cozy_chess::{util, Board, Move};
-use log::{error, info};
+use cozy_chess::{Board, Move, util};
 use std::{
     io::stdin,
     str::{FromStr, SplitWhitespace},
-    sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-
-/// Stands in for "no depth limit" when a search is bounded by time instead.
-/// Equal to `MAX_TABLE_PLY` (127), which is odd (required by `Position::new`),
-/// unreachable in practice (a mate in 64 is far beyond any game position), and
-/// is the maximum ply the transposition table can store (7-bit horizon field).
-const UCI_TIME_BOUNDED_PLY: usize = MAX_TABLE_PLY;
-
-/// A bare `go` should strictly search until `stop`, which cannot be honoured
-/// while the loop is synchronous, so a default budget is applied instead —
-/// hanging a GUI being the worse failure.
-const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
-
-/// Minimum transposition table size in megabytes accepted from a GUI.
-const HASH_MIN_MB: usize = 1;
-
-/// Maximum transposition table size in megabytes accepted from a GUI.
-///
-/// Raised from 1024 on 2026-12-05, to 16 GB, which is what GUIs in use here
-/// already offer. A tablebase-confirmed mate in 19 needed 889 MB, which fit
-/// inside the old 1024 MB ceiling with only 15% to spare, so it was one step
-/// away from making deep endgames unprovable over UCI.
-///
-/// A high ceiling is **not** free, so it is offered rather than recommended.
-/// Resident memory tracks the size declared, not the slots used. Measured on a
-/// 7,435-node search that fills 4,231 entries:
-///
-/// ```text
-/// declared     peak RSS   setup
-///   256 MB      257 MB    0.02 s
-///  1024 MB     1024 MB    0.08 s
-///  4096 MB     3606 MB    0.30 s
-/// 16384 MB     6588 MB    0.55 s
-/// ```
-///
-/// So choosing 16 GB costs about 6.5 GB and half a second before any useful
-/// work, even on a position that needs a few thousand entries. Over-sizing is
-/// the caller's informed choice; `default_memo_mb()` stays at 256 for that
-/// reason, and nothing here clamps against available RAM.
-///
-/// Growing it is also safe for correctness: the bucket index takes the low bits
-/// of the key and the tag the top 43, so a wider index only strengthens the
-/// false-hit argument in `memo`'s `Slot` docs.
-///
-/// The CLI's `--memo-mb` has never had a cap, so this removes an asymmetry
-/// between the two front ends rather than introducing a new risk.
-const HASH_MAX_MB: usize = 16384;
-
-/// Maximum number of principal variations accepted from a GUI.
-const MULTIPV_MAX: usize = 218;
-
-/// Maximum thread count declared to a GUI.
-///
-/// A machine-dependent maximum makes a GUI config file non-portable, and a GUI
-/// may send a stored value before reading the declared range. A fixed 1024 is
-/// the conventional declaration; oversubscription is the caller's choice, so no
-/// extra clamp against the core count is applied.
-const THREADS_MAX: usize = 1024;
 
 /// The limits parsed from a `go` command.
 struct GoLimits {
@@ -76,14 +22,11 @@ struct GoLimits {
     infinite: bool,
 }
 
-/// Parses the arguments of a `go` command.
-///
-/// `mate N` sets the horizon to `2N - 1`; `mate 0` and values whose doubled form
-/// is unrepresentable are rejected. `depth N` rounds an even `N` down to the
-/// nearest odd value, minimum 1, and emits an `info string` about the rounding;
-/// odd values pass through untouched. `movetime` and `infinite` are recognised.
-/// `wtime`, `btime`, `winc`, `binc`, `movestogo`, `nodes`, `searchmoves` and
-/// `ponder` are consumed and ignored.
+/// Parses the arguments of a `go` command. `mate N` sets the horizon to
+/// `2N - 1`, rejecting `mate 0` and unrepresentable values. `depth N`
+/// rounds an even `N` down to the nearest odd value (minimum 1), reporting
+/// the rounding. `movetime` and `infinite` are recognised; the rest are
+/// consumed and ignored.
 fn parse_go(mut args: SplitWhitespace) -> GoLimits {
     let mut mate_ply: Option<usize> = None;
     let mut depth_ply: Option<usize> = None;
@@ -100,7 +43,7 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
                 {
                     mate_ply = Some(ply);
                 } else {
-                    error!("Invalid mate value");
+                    write_uci_line("info string invalid mate value");
                 }
             }
             "depth" => {
@@ -118,13 +61,13 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
                     }
                     depth_ply = Some(odd);
                 } else {
-                    error!("Invalid depth value");
+                    write_uci_line("info string invalid depth value");
                 }
             }
             "movetime" => {
                 movetime_ms = args.next().and_then(|s| s.parse::<u64>().ok());
                 if movetime_ms.is_none() {
-                    error!("Invalid movetime value");
+                    write_uci_line("info string invalid movetime value");
                 }
             }
             "infinite" => {
@@ -146,13 +89,10 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
     }
 }
 
-/// Parses the arguments of a `setoption` command.
-///
-/// Returns `(name, value)`. The name is every token after the literal `name` up
-/// to the first literal `value`, joined with single spaces, so multi-word names
-/// such as `Clear Hash` survive. The value is every token after `value`, joined
-/// with single spaces; no `value` token, or nothing after it, yields `None`.
-/// Returns `None` if `name` is absent or has no tokens after it.
+/// Parses the arguments of a `setoption` command into `(name, value)`.
+/// The name is every token up to the literal `value`, joined with single
+/// spaces, so multi-word names like `Clear Hash` survive; no `value`
+/// token yields `None` for the value. `None` overall if `name` is absent.
 fn parse_setoption(mut args: SplitWhitespace) -> Option<(String, Option<String>)> {
     if args.next()? != "name" {
         return None;
@@ -236,15 +176,11 @@ impl Uci {
                 }
                 Ok(_) => {}
             }
-            let mut input_bak = input.clone();
-            input_bak.pop();
-            let input_bak_str = input_bak.as_str();
             let mut words = input.split_whitespace();
 
             match words.next() {
                 Some(command) => {
                     let args = words;
-                    info!("| {input_bak_str}");
                     match command {
                         "uci" => {
                             self.send_id();
@@ -289,7 +225,7 @@ impl Uci {
                         }
                     }
                     if fields.is_empty() {
-                        error!("No FEN found");
+                        self.send_string("info string no FEN found");
                         return;
                     }
                     let fen = fields.join(" ");
@@ -320,15 +256,12 @@ impl Uci {
     /// position is left as it was before the illegal move, not advanced past it.
     fn play_moves(&mut self, args: &mut SplitWhitespace) {
         for move_str in args.by_ref() {
-            match util::parse_uci_move(&self.board, move_str) {
-                Ok(m) => {
-                    info!("Move: {move_str}");
-                    self.board.play_unchecked(m);
-                }
-                Err(_) => {
-                    error!("Illegal move: {move_str}");
-                    return;
-                }
+            let played = util::parse_uci_move(&self.board, move_str)
+                .ok()
+                .and_then(|m| self.board.try_play(m).ok());
+            if played.is_none() {
+                self.send_string(&format!("info string illegal move: {move_str}"));
+                return;
             }
         }
     }
@@ -502,22 +435,11 @@ impl Uci {
         self.send_string("id author Eugen Lindorfer");
     }
 
-    /// Declares the options a GUI may set.
-    ///
-    /// A large `Hash` can be the difference between a proof and no answer at
-    /// all, so the ceiling is generous. On `k7/1r6/K7/B7/8/8/8/2R5 w - -`
-    /// (mate in 19, tablebase-confirmed) the proof needs 116,541,824 entries,
-    /// i.e. 889 MB of 8-byte slots. At the 256 MB default the table is 3.47x
-    /// oversubscribed and the search thrashes: over 100 minutes without an
-    /// answer, against 133 seconds once the table fits. Too small is unbounded,
-    /// while too large merely wastes memory.
-    ///
-    /// The floor is 1 MB, which only costs time: correctness does not depend on
-    /// table size. Note, though, that the proof in `memo`'s `Slot` docs — that
-    /// index and tag together reconstruct the whole key, so false hits are
-    /// impossible — needs at least 2^21 buckets, i.e. 128 MB. Below that the
-    /// guarantee weakens to a 2^-43 probability per comparison rather than
-    /// zero, which is why the default never goes under 128 MB.
+    /// Declares the options a GUI may set. `Hash`'s ceiling is generous: a
+    /// large table can be the difference between a proof and no answer,
+    /// since too small a table is unbounded in cost while too large
+    /// merely wastes memory. The floor is 1 MB; correctness never depends
+    /// on table size.
     fn send_options(&self) {
         self.send_string(&format!(
             "option name Hash type spin default {} min {HASH_MIN_MB} max {HASH_MAX_MB}",
@@ -598,21 +520,16 @@ impl Uci {
         }
     }
 
-    /// Outputs and logs a string.
+    /// Writes a line to the GUI.
     fn send_string(&self, s: &str) {
         write_uci_line(s);
-        info!("|   {s}");
     }
 }
 
 /// Writes an `info string` naming the mate distance a search proved but
-/// could not recover a line for, or runs `fallback` when nothing was proven.
-///
-/// `bestmove 0000` is taken from `pv[0]` of a reconstructed line, so a
-/// reconstruction that ran out of its budget leaves nothing to take that
-/// move from; without this, a GUI would see the same output as "no forced
-/// mate exists", which is a different and stronger claim than "one exists
-/// but could not be read back out in time".
+/// could not recover a line for, or runs `fallback` when nothing was
+/// proven. Without this, a reconstruction that ran out of budget would
+/// look identical to "no forced mate exists" to a GUI.
 fn write_unresolved_or(position: &Position, fallback: impl FnOnce()) {
     match position.unresolved_proof() {
         Some(distance) => {

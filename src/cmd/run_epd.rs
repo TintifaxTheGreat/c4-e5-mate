@@ -2,7 +2,7 @@
 //! and print a summary.
 
 use crate::cmd::args::EpdOptions;
-use c4_e5_mate::mate_finder::epd::{parse_line, resolve_pv, EpdEntry};
+use c4_e5_mate::mate_finder::epd::{EpdEntry, parse_line, resolve_pv};
 use c4_e5_mate::mate_finder::memo::default_memo_mb;
 use c4_e5_mate::mate_finder::position::{Position, PositionCache};
 use std::time;
@@ -130,15 +130,11 @@ fn finish_entry(
     }
 }
 
-/// Runs the EPD mode.
-///
-/// Three phases: filter entries in input order, process positions in input
-/// order (each worker reuses one cache — sound because table entries are
-/// proven facts keyed by Zobrist hash), then emit output in input order and
-/// aggregate counters. With N workers, up to N caches are live concurrently,
-/// so the address-space reservation is N * memo_mb; resident memory is far
-/// less because `alloc_zeroed` + `MADV_HUGEPAGE` only faults pages actually
-/// touched.
+/// Runs the EPD mode: filters entries, processes positions (each worker
+/// reusing one cache, sound since entries are facts keyed by hash), then
+/// emits output and aggregates counters, all in input order. With N
+/// workers, up to N caches are live, so reserved address space is
+/// `N * memo_mb`; resident memory stays far lower.
 pub(crate) fn run_epd_mode(opts: &EpdOptions) {
     let (entries, parse_errors) = parse_lenient(&opts.content);
 
@@ -224,7 +220,16 @@ pub(crate) fn run_epd_mode(opts: &EpdOptions) {
     let nps = total_nodes as f64 / elapsed.as_secs_f64();
     println!(
         "solved: {}  failed: {}  truncated: {}  skipped_deep: {}  unsupported_negative: {}  no_bm: {}  pv_unresolved: {}  parse_errors: {}  nodes: {}  nps: {}",
-        solved, failed, truncated, skipped_deep, unsupported_negative, no_bm, pv_unresolved, parse_errors, total_nodes, nps as u64
+        solved,
+        failed,
+        truncated,
+        skipped_deep,
+        unsupported_negative,
+        no_bm,
+        pv_unresolved,
+        parse_errors,
+        total_nodes,
+        nps as u64
     );
     println!("elapsed: {:?}", elapsed);
     if failed > 0 || (solved == 0 && parse_errors > 0) {

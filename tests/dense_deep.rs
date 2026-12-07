@@ -1,26 +1,6 @@
-//! Asserts node counts for dense positions with mates from 15 plies up.
-//!
-//! Positions are drawn from an external mate corpus, filtered to at least 16
-//! pieces so they are genuinely dense rather than endgames that happen to be
-//! deep — see `plans/` for which corpus and how the sample was taken. The
-//! cases are a graded sample, ordered by cost rather than by mate length,
-//! because mate length is a poor predictor of difficulty: what drives cost is
-//! how forced the lines are, not how long they run.
-//!
-//! Three rules carried over from `benchmark.rs`:
-//!
-//! - Node counts are asserted because they are deterministic. Wall times are
-//!   reported only; they drift about 10% between batches on this machine.
-//! - Baselines are measured via `mate_distance()`, the pure search. The CLI's
-//!   default `best` format additionally evaluates every root move to collect
-//!   all optimal ones, so CLI figures are legitimately higher and must not be
-//!   compared against these.
-//! - Every case is `#[ignore]`d. In the dev profile these cost roughly 3.5x
-//!   their release time, which is far too slow for `cargo test`.
-//!
-//! The table size is pinned with `with_memo_mb(MEMO_MB)` rather than left at
-//! the default. Node counts depend on table size, so a suite that uses the
-//! default is invalidated every time the default changes.
+//! Asserts node counts for dense positions with mates from 15 plies up,
+//! drawn from an external corpus filtered to at least 16 pieces. Every
+//! case is `#[ignore]`d — too slow in the dev profile for `cargo test`.
 
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::Position;

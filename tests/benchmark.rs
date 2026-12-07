@@ -1,22 +1,6 @@
-//! Asserts node counts for a small set of canonical positions.
-//!
-//! Node counts are deterministic, so a regression can fail a test instead of
-//! needing to be noticed. Wall times drift ±10% within an hour on this
-//! machine, so they are only reported, never asserted — asserting them would
-//! make the suite flaky and it would end up ignored.
-//!
-//! Budget rule: a case belongs in `FAST` only if it costs under roughly 1.5 s
-//! in the dev profile, because that is what `cargo test` pays. Everything else
-//! goes behind `#[ignore]` and is run in release. The dev profile
-//! (`opt-level = 1`) is about 3.5x slower than release, so size cases against
-//! dev, not release.
-//!
-//! These baselines are measured via `mate_distance()`, the pure search. The
-//! CLI's default `best` format additionally re-evaluates every root move to
-//! collect all optimal moves, which costs extra nodes when a mate is found —
-//! 183,764 at dense-13. So README and plan figures taken from the CLI are
-//! legitimately higher than these, and the two must not be compared.
-//! Positions with no mate agree on both paths.
+//! Asserts node counts for a small set of canonical positions, since
+//! counts are deterministic and wall times drift. Fast cases run under
+//! `cargo test`; slow ones are `#[ignore]`d and run in release.
 
 use c4_e5_mate::mate_finder::epd::parse_file;
 use c4_e5_mate::mate_finder::fen::normalise;
@@ -29,13 +13,9 @@ use std::time::Instant;
 /// Follows the same convention as `dense_deep.rs`.
 const MEMO_MB: usize = 256;
 
-/// A benchmark case: position, depth, whether `--forced` applies, the expected
-/// node count, what last changed it, and a wall-clock budget.
-///
-/// The budget exists to convert a hang into a failure, not to detect modest
-/// slowdowns, so it is deliberately generous. It must also accommodate the dev
-/// profile, which is roughly 3.5x slower than release, since `cargo test`
-/// runs in dev.
+/// A benchmark case: position, depth, `--forced` flag, expected node
+/// count, note, and wall-clock budget. The budget converts a hang into a
+/// failure rather than detecting modest slowdowns, so it is generous.
 struct Case {
     name: &'static str,
     fen: &'static str,
@@ -136,11 +116,7 @@ fn assert_nodes(case: &Case, nodes: u64, elapsed: std::time::Duration, truncated
         let delta = 100.0 * (nodes as f64 - case.nodes as f64) / case.nodes as f64;
         panic!(
             "{}: node count {} != baseline {} ({:+.2}%)\n  note: {}\n  A change here is expected if the search changed.\n  Fix: update the baseline AND the note in the same commit.",
-            case.name,
-            nodes,
-            case.nodes,
-            delta,
-            case.note,
+            case.name, nodes, case.nodes, delta, case.note,
         );
     }
 }
@@ -193,16 +169,10 @@ fn benchmark_slow() {
     }
 }
 
-/// Gates the 111-entry `#1`-`#4` slice of an external mate corpus on its node
-/// total.
-///
-/// The node total is deterministic, so it is asserted; wall time is only
-/// reported, since machine drift scales every position together.
-///
-/// The corpus path comes from `C4E5_CORPUS_EPD` and the file is never vendored,
-/// so this skips cleanly when the variable is unset or the file is missing. It
-/// used to hard-code one machine's absolute path, which skipped silently
-/// everywhere else and so asserted nothing at all.
+/// Gates the 111-entry `#1`-`#4` slice of an external mate corpus on its
+/// node total, which is asserted since it's deterministic; wall time is
+/// only reported. The corpus is never vendored, so this skips cleanly
+/// when `C4E5_CORPUS_EPD` is unset or the file is missing.
 #[test]
 #[ignore]
 fn corpus_111() {

@@ -1,14 +1,8 @@
-//! A broad, randomly-sampled evaluation suite for ordering and pruning changes.
-//!
-//! `dense_deep.rs` asserts exact node counts on hand-picked, survivorship-biased
-//! cases. This tier samples an external corpus at runtime and asserts only
-//! proven distances, reporting nodes. It is budget-bound, not node-bound.
-//!
-//! The corpus is deliberately **not** vendored, not even as copied positions:
-//! the suites this samples are published under the GPL while this crate is MIT.
-//! Reading it from a path at run time keeps the licences from mixing, and has
-//! the side benefit that the sample is regenerated from a seed on every run
-//! rather than cached somewhere that can go stale.
+//! A broad, randomly-sampled evaluation suite for ordering and pruning
+//! changes. `dense_deep.rs` asserts exact node counts on hand-picked
+//! cases; this tier samples an external corpus at runtime and asserts
+//! only proven distances, reporting nodes. Budget-bound, not node-bound.
+//! The corpus is never vendored (it is GPL; this crate is MIT).
 
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::Position;
@@ -107,15 +101,10 @@ fn parse_line(line: &str) -> Option<Candidate> {
     })
 }
 
-/// Loads, filters, shuffles and truncates the corpus sample.
-///
-/// Returns `None` and prints a `SKIP:` line when the corpus is absent, so the
-/// suite never fails for a missing input — which is the normal state on a
-/// machine that has not been given a corpus.
-///
-/// Set `C4E5_EVAL_EPD` to an EPD file whose lines read `FEN bm #N;`, where `N`
-/// is the mate length in moves and a negative `N` means the side to move is the
-/// one being mated.
+/// Loads, filters, shuffles and truncates the corpus sample. Returns
+/// `None` and prints a `SKIP:` line when the corpus is absent, the normal
+/// state on a machine without one. Set `C4E5_EVAL_EPD` to an EPD file of
+/// `FEN bm #N;` lines; a negative `N` means the side to move is mated.
 fn load_sample() -> Option<Sample> {
     let path = match std::env::var_os("C4E5_EVAL_EPD") {
         Some(value) => PathBuf::from(value),
@@ -181,7 +170,7 @@ fn median(values: &mut [u64]) -> Option<f64> {
     }
     values.sort_unstable();
     let mid = values.len() / 2;
-    Some(if values.len().is_multiple_of(2) {
+    Some(if values.len() % 2 == 0 {
         (values[mid - 1] as f64 + values[mid] as f64) / 2.0
     } else {
         values[mid] as f64

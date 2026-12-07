@@ -1,17 +1,6 @@
-extern crate c4_e5_mate;
-
 use c4_e5_mate::mate_finder::position::Position;
-use log::LevelFilter;
 use test_case::test_case;
 
-const LOG_LOCATION: &str = "c4-e5-mate.log";
-
-#[cfg(test)]
-#[ctor::ctor(unsafe)]
-fn init() {
-    simple_logging::log_to_file(LOG_LOCATION, LevelFilter::Info)
-        .expect("Logfile cannot be opened.");
-}
 static TEST_RESOURCE: &[&str] = &[
     "8/4k3/7R/R7/8/8/8/K7 w - - 0 1;a5a7, e7d8, h6h8\na5a7, e7e8, h6h8\na5a7, e7f8, h6h8",
     "7k/8/6K1/6R1/8/8/8/8 w - - 0 1;g5a5, h8g8, a5a8\ng5b5, h8g8, b5b8\ng5c5, h8g8, c5c8\ng5d5, h8g8, d5d8\ng5e5, h8g8, e5e8\ng6f7, h8h7, g5h5",

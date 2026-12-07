@@ -1,25 +1,25 @@
 [package]
 name = "c4-e5-mate"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Eugen Lindorfer"]
-edition = "2021"
-description = "A chess mate finder built on cozy-chess that enumerates every forced-mate line available to the side to move within a ply horizon."
+edition = "2024"
+description = "A chess mate finder built on cozy-chess that enumerates every forced-mate line available."
 readme = "README.md"
 repository = "https://github.com/TintifaxTheGreat/c4-e5-mate"
 license = "MIT"
-keywords = ["game", "chess"]
-categories = ["games"]
+documentation = "https://docs.rs/c4-e5-mate"
+rust-version = "1.85"
+keywords = ["chess", "mate", "chess-engine", "uci", "solver"]
+categories = ["games", "command-line-utilities", "algorithms"]
+exclude = [".github/", "docs/"]
 
 [dependencies]
 cozy-chess = "0.3"
 rayon = "1.8"
 libc = "0.2"
-log = { version = "0.4", features = ["release_max_level_off"] }
-simple-logging = "2.0"
 
 [dev-dependencies]
 test-case = "3.0.0"
-ctor = "1.0"
 
 [profile.dev]
 opt-level = 1
