@@ -1,19 +1,9 @@
-//! Cross-checks the engine against an independent reference solver.
-//!
-//! The reference is a plain full-width recursive search with a straightforward
-//! memo, written independently of the engine's search. Agreement on a large
-//! sample therefore validates the engine's depth-keyed memo and line
-//! enumeration against a simple oracle. Each position is checked twice — once
-//! with the unbounded memo and once with `--memo-mb 0`, the minimum 16-slot
-//! table, which is far smaller than the search and so forces a victim choice
-//! on nearly every insert — because eviction must only cost time and never
-//! change an answer.
-//!
-//! The sample sizes below are kept small enough for a normal `cargo test`.
-//! Raise them when changing the search: 20000 scattered and 3000 playout
-//! positions run in about five minutes and have both been verified clean.
+//! Cross-checks the engine against an independent reference solver: a
+//! plain full-width recursive search written independently of the
+//! engine's search. Each position is checked twice, once with the
+//! unbounded memo and once with `--memo-mb 0` (forcing a victim choice on
+//! nearly every insert), because eviction must only cost time, never change an answer.
 
-extern crate c4_e5_mate;
 use c4_e5_mate::mate_finder::position::Position;
 use cozy_chess::{Board, BoardBuilder, Color, GameStatus, Move, Piece};
 use std::collections::HashMap;

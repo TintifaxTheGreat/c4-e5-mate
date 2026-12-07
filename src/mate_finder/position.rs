@@ -4,40 +4,22 @@ use super::checks::validate_check_gen;
 use super::constants::*;
 use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{
-    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, BitBoard,
-    Board, Color, GameStatus, Move, Piece, Rank, Square,
+    BitBoard, Board, Color, GameStatus, Move, Piece, Rank, Square, get_bishop_moves,
+    get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves,
 };
 use std::cell::Cell;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-const HORIZON_BUCKETS: usize = 64;
-
-/// Ply passed by callers outside the progress-reporting search, chosen so that
-/// it can never fall inside the tracked range however deep the recursion goes,
-/// and so that adding the search depth to it cannot overflow.
-pub(crate) const UNTRACKED_PLY: usize = usize::MAX / 2;
-
-/// How often the node counter is published for cross-thread readers. A power
-/// of two so the check is a mask rather than a division. At a few million
-/// nodes per second this publishes often enough to look continuous.
-const NODE_PUBLISH_INTERVAL: u64 = 65_536;
-
-/// Divisor applied to a defender reply's score when the reply sets up a check
-/// for the next ply. A lower score is searched first, so the discount promotes
-/// replies that constrain the attacker. Set to 1 to disable the term.
-const DELAY_DISCOUNT: i32 = 2;
-
-/// How many plies below the root report move-by-move progress. Two gives the
-/// bar roughly a few hundred steps instead of a few dozen, which matters
-/// because a single root move can hold most of a depth's work.
-const PROGRESS_PLIES: usize = 2;
-
-/// Minimum `remaining` depth before a node is worth splitting. Below this the
-/// subtrees are too small to cover the rayon task overhead (~10 k node floor).
-const SPLIT_MIN_REMAINING: usize = 7;
+/// Filler value for the unused tail of a fixed-capacity move buffer sized to
+/// [`MAX_LEGAL_MOVES`]. `from == to` so it can never equal a real move.
+const KILLER_SENTINEL: Move = Move {
+    from: Square::A1,
+    to: Square::A1,
+    promotion: None,
+};
 
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
@@ -81,6 +63,36 @@ pub struct SearchStats {
     pub peak_rss_mb: usize,
 }
 
+/// Last two mate-achieving attacker moves per ply, maintained by
+/// [`Position::record_killer`] and consulted by
+/// [`Position::ordered_alpha_moves`] to reorder each alpha node's move list.
+#[derive(Clone, Copy)]
+struct KillerTable {
+    first: [Option<Move>; MAX_KILLER_PLY],
+    second: [Option<Move>; MAX_KILLER_PLY],
+}
+
+impl KillerTable {
+    /// Returns an empty table.
+    fn new() -> Self {
+        Self {
+            first: [None; MAX_KILLER_PLY],
+            second: [None; MAX_KILLER_PLY],
+        }
+    }
+}
+
+/// Builds one fresh, per-ply set of move buffers for [`Position::move_bufs`].
+/// Only ever called from [`Position::with_board`] and
+/// [`Position::worker_clone`], never per node, so the one-time cost of
+/// filling [`MAX_KILLER_PLY`] buffers with [`KILLER_SENTINEL`] is paid once
+/// per search (or per worker), not once per alpha node.
+fn new_move_bufs() -> Box<[std::cell::RefCell<[Move; MAX_LEGAL_MOVES]>]> {
+    (0..MAX_KILLER_PLY)
+        .map(|_| std::cell::RefCell::new([KILLER_SENTINEL; MAX_LEGAL_MOVES]))
+        .collect()
+}
+
 /// A chess position together with a search depth.
 ///
 /// `max_ply` is the maximum number of plies to search for a forced mate and is
@@ -109,6 +121,18 @@ pub struct Position {
     published_total: [Arc<AtomicU64>; PROGRESS_PLIES],
     peak_entries: Cell<u64>,
     horizon_inserts: [Cell<u64>; HORIZON_BUCKETS],
+    /// Last two mate-achieving attacker moves per ply. Maintained by
+    /// [`Position::record_killer`] and consulted by
+    /// [`Position::ordered_alpha_moves`] to reorder each alpha node's move
+    /// list (newest first). Each worker clone gets its own table (see
+    /// [`Position::worker_clone`]), so this needs no shared mutable state.
+    killers: std::cell::RefCell<KillerTable>,
+    /// One fixed-capacity move buffer per ply below [`MAX_KILLER_PLY`],
+    /// filled once per [`Position`] (or worker clone) and reused node after
+    /// node rather than reinitialised per node. One buffer per ply, not one
+    /// shared buffer, because a node's buffer stays borrowed across its own
+    /// recursive call into the next ply's buffer.
+    move_bufs: Box<[std::cell::RefCell<[Move; MAX_LEGAL_MOVES]>]>,
     memo_mb: Option<usize>,
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
@@ -135,15 +159,24 @@ pub struct Position {
     /// Distinct from `running` being false: a deadline that expires after the
     /// search has already finished truncates nothing.
     aborted: Cell<bool>,
+    /// Wall-clock deadline for PV/root-move reconstruction, set by
+    /// [`Position::resume_for_reconstruction`] and checked in place of
+    /// `deadline` once reconstruction is under way. See that method and
+    /// [`RECONSTRUCTION_BUDGET`] for why reconstruction needs its own bound
+    /// rather than reusing `deadline` or running unbounded.
+    reconstruction_deadline: Cell<Option<Instant>>,
+    /// Set by [`Position::principal_variation_impl`] and
+    /// [`Position::best_moves_with_progress`] when a mate distance was
+    /// proven but [`RECONSTRUCTION_BUDGET`] ran out before a line could be
+    /// recovered from it, so a caller that only sees `None`/an empty move
+    /// list back can still report the distance it does know.
+    unresolved_proof: Cell<Option<usize>>,
 }
 
 impl Position {
-    /// Create a position from a FEN string and a maximum search depth in plies.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `max_ply` is even, exceeds `MAX_TABLE_PLY` (127), or if `fen`
-    /// does not parse as a valid FEN.
+    /// Create a position from a FEN string and a maximum search depth in
+    /// plies. Panics if `max_ply` is even, exceeds `MAX_TABLE_PLY` (127), or
+    /// if `fen` does not parse.
     pub fn new(fen: String, max_ply: usize) -> Self {
         assert!(max_ply % 2 == 1, "Max ply must be odd");
         match Board::from_str(&fen) {
@@ -152,17 +185,10 @@ impl Position {
         }
     }
 
-    /// Builds a position around an already parsed board.
-    ///
-    /// This is the single initialiser list shared by [`Position::new`] and
-    /// `Default`, so a new field cannot be added to one and forgotten in the
-    /// other.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `max_ply` exceeds `MAX_TABLE_PLY`, because the transposition
-    /// table stores plies in 7-bit fields and a larger value would silently
-    /// truncate a proven mate distance into a wrong answer.
+    /// Builds a position around an already parsed board; the single
+    /// initialiser shared by [`Position::new`] and `Default`. Panics if
+    /// `max_ply` exceeds `MAX_TABLE_PLY`, whose 7-bit field would otherwise
+    /// truncate a proven distance into a wrong answer.
     fn with_board(board: Board, max_ply: usize) -> Self {
         assert!(
             max_ply <= MAX_TABLE_PLY,
@@ -183,6 +209,8 @@ impl Position {
             published_nodes: Arc::new(AtomicU64::new(0)),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
+            killers: std::cell::RefCell::new(KillerTable::new()),
+            move_bufs: new_move_bufs(),
             memo_mb: None,
             forced: false,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -191,6 +219,8 @@ impl Position {
             running: Arc::new(AtomicBool::new(true)),
             deadline: None,
             aborted: Cell::new(false),
+            reconstruction_deadline: Cell::new(None),
+            unresolved_proof: Cell::new(None),
         }
     }
 
@@ -204,16 +234,11 @@ impl Position {
         self
     }
 
-    /// Restricts the search to all-checks mates: every move played by the
-    /// mating side must be a check, while the defender remains free to play
-    /// any legal move.
-    ///
-    /// When an all-checks mate exists, the result is the shortest such mate
-    /// and is at least as long as the ordinary forced-mate distance; when no
-    /// such mate exists, the result is `None`. A position whose optimal mate
-    /// needs a quiet move by the mating side falls into the latter case. The
-    /// memo holds only forced distances, so a `Position` in this mode must not
-    /// share its table with one in the other.
+    /// Restricts the search to all-checks mates: every mating-side move must
+    /// be a check; the defender still plays anything legal. The result is
+    /// the shortest such mate, at least as long as the ordinary forced mate,
+    /// or `None` if the fastest mate needs a quiet move. Do not share a memo
+    /// table between forced and non-forced searches.
     pub fn with_forced(mut self) -> Self {
         self.forced = true;
         self
@@ -236,6 +261,36 @@ impl Position {
     /// absence of a mate; it may still have proven one at a completed depth.
     pub fn was_truncated(&self) -> bool {
         self.aborted.get()
+    }
+
+    /// Re-arms the stop flag so PV/root-move reconstruction can re-derive a
+    /// memo entry the search evicted, under a fresh
+    /// [`RECONSTRUCTION_BUDGET`]. A no-op unless [`Position::was_truncated`]
+    /// is true; callers must pair this with
+    /// [`Position::stop_reconstruction`] so the budget cannot outlive it.
+    fn resume_for_reconstruction(&self) {
+        if !self.aborted.get() {
+            return;
+        }
+        self.running.store(true, Ordering::Relaxed);
+        self.reconstruction_deadline
+            .set(Some(Instant::now() + RECONSTRUCTION_BUDGET));
+    }
+
+    /// Clears the reconstruction budget armed by
+    /// [`Position::resume_for_reconstruction`], so it cannot govern anything
+    /// that runs on this `Position` afterwards. A no-op if none was armed.
+    fn stop_reconstruction(&self) {
+        self.reconstruction_deadline.set(None);
+    }
+
+    /// The mate distance proven by the most recent search, when the line
+    /// achieving it could not be recovered inside [`RECONSTRUCTION_BUDGET`].
+    ///
+    /// `None` otherwise: no search ran, no mate was found, or reconstruction
+    /// succeeded and the real answer already carries the distance.
+    pub fn unresolved_proof(&self) -> Option<usize> {
+        self.unresolved_proof.get()
     }
 
     /// Sets the number of threads used to evaluate root moves in `best_moves`.
@@ -299,12 +354,24 @@ impl Position {
         }
     }
 
-    /// Creates a worker copy of this `Position` for use in one search task.
-    ///
-    /// The worker shares all `Arc` fields (`running`, `published_nodes`,
-    /// `published_done`, `published_total`) so it respects the global stop flag
-    /// and contributes to the progress bar. All `Cell` counters start at zero so
-    /// they can be summed across workers after the task finishes.
+    /// Promotes `mv` to the front of the per-ply attacker-killer table for
+    /// `ply`, demoting the previous front entry to the second slot. A no-op
+    /// if `mv` is already front, or `ply` is beyond the table's reach.
+    /// Drives the ordering [`Position::ordered_alpha_moves`] applies.
+    fn record_killer(&self, ply: usize, mv: Move) {
+        if ply >= MAX_KILLER_PLY {
+            return;
+        }
+        let mut killers = self.killers.borrow_mut();
+        if killers.first[ply] != Some(mv) {
+            killers.second[ply] = killers.first[ply];
+            killers.first[ply] = Some(mv);
+        }
+    }
+
+    /// Creates a worker copy of this `Position` for one search task. Shares
+    /// the `Arc` fields so it respects the global stop flag and updates
+    /// progress; `Cell` counters start at zero so they can be summed later.
     pub(crate) fn worker_clone(&self) -> Self {
         Self {
             max_ply: self.max_ply,
@@ -320,6 +387,8 @@ impl Position {
             published_total: self.published_total.each_ref().map(Arc::clone),
             peak_entries: Cell::new(0),
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
+            killers: std::cell::RefCell::new(KillerTable::new()),
+            move_bufs: new_move_bufs(),
             memo_mb: self.memo_mb,
             forced: self.forced,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -328,15 +397,14 @@ impl Position {
             running: Arc::clone(&self.running),
             deadline: self.deadline,
             aborted: Cell::new(false),
+            reconstruction_deadline: Cell::new(self.reconstruction_deadline.get()),
+            unresolved_proof: Cell::new(None),
         }
     }
 
-    /// Adds all counter fields from `other` into `self`.
-    ///
-    /// `peak_entries` is a global property of the shared table; with multiple
-    /// workers it is approximate (each worker sees only the entries it inserted
-    /// and the ones already there at start). The merge takes the maximum rather
-    /// than summing, which is the least-wrong single value.
+    /// Adds all counter fields from `other` into `self`. `peak_entries` is
+    /// approximate with multiple workers, so the merge takes the maximum
+    /// rather than summing, the least-wrong single value.
     pub(crate) fn absorb_stats(&self, other: &Position) {
         self.nodes.set(self.nodes.get() + other.nodes.get());
         self.probes.set(self.probes.get() + other.probes.get());
@@ -362,27 +430,10 @@ impl Position {
         }
     }
 
-    /// Visits every legal move for the side to move, checks first.
-    ///
-    /// When `remaining == 1` or `forced` is set the visit is restricted to the
-    /// check superset, because only a check can complete a mate at the final
-    /// ply and `forced` mode allows no quiet moves at all. Otherwise the visit
-    /// is a full enumeration in three ordered tiers: pieces whose source is in
-    /// `masks.sources` first, then pieces outside `sources` whose destination
-    /// is in `masks.dests`, then the rest. A superset is acceptable for
-    /// ordering because nothing is excluded, so the soundness argument that
-    /// makes a superset mandatory for filtering does not apply here.
-    ///
-    /// Two further tiers have been tried and rejected on measurement: captures
-    /// between the checks and the remainder (−0.10% nodes) and flight-square
-    /// coverage (~0%, and 2.16% *worse* at 13 plies). Both reorder only the
-    /// non-checking moves, and that residue is where mates are not. See
-    /// `plans/move-ordering.md` before proposing a fourth tier.
-    ///
-    /// Every legal move is emitted exactly once: pieces in `sources` are
-    /// consumed by pass 1 and excluded from the rest, while the other pieces
-    /// have their destinations partitioned two ways — `dests`, then `!dests`.
-    /// Those are disjoint and their union is everything.
+    /// Visits every legal move for the side to move, checks first. When
+    /// `remaining == 1` or `forced`, only the check superset is visited —
+    /// sound for ordering though not as a filter. Otherwise all moves are
+    /// visited in three ordered, disjoint tiers, each emitted once.
     fn for_each_alpha_move(&self, board: &Board, remaining: usize, mut f: impl FnMut(Move)) {
         let masks = check_masks(board);
         if remaining == 1 || self.forced {
@@ -425,6 +476,99 @@ impl Position {
         }
     }
 
+    /// Fills `out` with this alpha node's legal moves, stably partitioned so
+    /// killer-table entries (if actually legal here) come first, then
+    /// everything else in original order. Promotion is in place via
+    /// `rotate_right`, needing no second buffer; `out` only needs
+    /// [`MAX_LEGAL_MOVES`] capacity, not initialised content.
+    fn ordered_alpha_moves(
+        &self,
+        board: &Board,
+        remaining: usize,
+        ply: usize,
+        out: &mut [Move],
+    ) -> usize {
+        let mut count = 0usize;
+        self.for_each_alpha_move(board, remaining, |mv| {
+            out[count] = mv;
+            count += 1;
+        });
+
+        if ply < MAX_KILLER_PLY {
+            let (killer_first, killer_second) = {
+                let killers = self.killers.borrow();
+                (killers.first[ply], killers.second[ply])
+            };
+            let mut front = 0usize;
+            for mv in [killer_first, killer_second].into_iter().flatten() {
+                if let Some(offset) = out[front..count].iter().position(|&m| m == mv) {
+                    out[front..=front + offset].rotate_right(1);
+                    front += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Searches an alpha node's already-ordered `moves`, narrowing the
+    /// horizon once a mate distance is in hand. Returns the result and the
+    /// achieving move for [`Position::record_killer`] to promote. Factored
+    /// out so [`Position::eval_node`] can use either buffer source.
+    fn search_alpha_children(
+        &self,
+        board: &Board,
+        remaining: usize,
+        ply: usize,
+        cache: &Memo,
+        tracked: bool,
+        moves: &[Move],
+    ) -> (Option<usize>, Option<Move>) {
+        if tracked {
+            self.publish_progress(ply, 0, moves.len() as u64);
+        }
+
+        let mut min_d = usize::MAX;
+        let mut done = 0u64;
+        let mut best_move: Option<Move> = None;
+        for &mv in moves {
+            if tracked {
+                done += 1;
+                self.published_done[ply].store(done, Ordering::Relaxed);
+                for deeper in (ply + 1)..PROGRESS_PLIES {
+                    self.published_total[deeper].store(0, Ordering::Relaxed);
+                }
+            }
+            let mut child = board.clone();
+            child.play_unchecked(mv);
+            if self.forced && child.checkers().is_empty() {
+                continue;
+            }
+            let horizon = if min_d == usize::MAX {
+                remaining - 1
+            } else {
+                min_d.saturating_sub(1)
+            };
+            let timed = self.profile_root && ply == 0;
+            let started = timed.then(Instant::now);
+            let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
+            if let Some(t) = started {
+                self.root_profile.borrow_mut().push((mv, t.elapsed()));
+            }
+            if let Some(d) = outcome {
+                if d < min_d {
+                    min_d = d;
+                    best_move = Some(mv);
+                }
+            }
+        }
+        let result = if min_d == usize::MAX {
+            None
+        } else {
+            Some(min_d + 1)
+        };
+        (result, best_move)
+    }
+
     /// Publishes progress at `ply` and invalidates all deeper levels.
     ///
     /// A shallower node advancing means the deeper node's move list is no
@@ -458,94 +602,20 @@ impl Position {
         Arc::clone(&self.published_nodes)
     }
 
-    /// Evaluate a position to get its forced-mate distance in plies.
+    /// Evaluates a position for its forced-mate distance within `remaining`
+    /// plies, using `cache` keyed on the position hash. Alpha (mating side):
+    /// min over children + 1, if any forces mate; beta (defender): max over
+    /// children + 1, only if all children do. `ply` is the root distance:
+    /// the driver passes 0, recursion passes `ply + 1`, and callers outside
+    /// the progress search pass [`UNTRACKED_PLY`].
     ///
-    /// `remaining` is the search horizon: the number of plies still available.
-    /// The memo is keyed on the position hash and holds an [`Entry`] per
-    /// position. An exact distance answers the query outright, but only counts
-    /// as a mate if it fits inside the remaining horizon. A recorded failure
-    /// answers the query only when it was established at a horizon at least as
-    /// deep as the one being asked about.
+    /// An exact cached distance answers any horizon it fits inside; a
+    /// recorded failure answers only when established at horizon `>=
+    /// remaining`, since a shallow failure cannot answer a deeper query.
     ///
-    /// Alpha (mating side): min over children + 1, if any child forces mate.
-    /// Beta (defender): max over children + 1, only if ALL children force mate.
-    ///
-    /// The alpha branch narrows the horizon as it goes: once a mate at distance
-    /// `min_d` is in hand, any child whose value is `>= min_d` cannot improve
-    /// the minimum, so it need only be searched to horizon `min_d - 1`. A
-    /// shorter mate needs *less* horizon, so lowering the bound can never prune
-    /// one away.
-    ///
-    /// The defender's reply score is a priority: lower is searched first.
-    /// Piece-type weights matter: flat 1/1/1 cost 30.5% over 3/5/7. The order
-    /// matters more than the values: ascending queen, rook, minor beats
-    /// descending by about 26% (C 20,688,718, F 20,716,080). The shipping set is
-    /// 2/3/4; 3/5/7 measured 0.93% better on the 12-case total, and that near
-    /// equivalence is why 2/3/4 was chosen. Totals sum nodes over the 12
-    /// `dense_deep` cases, measured 2026-12-04.
-    ///
-    /// A non-checking reply that could check the attacker next ply has its
-    /// score divided by `DELAY_DISCOUNT` (minimum 1), so it is searched
-    /// earlier. Detection intersects the piece's attacks from the reply's
-    /// destination with its attacks from the attacking king, current occupancy.
-    /// The term is skipped in forced mode: the mode already restricts the
-    /// attacker to checks, so a defender check threat adds little, and the
-    /// reordering measured 38.8% worse on the 31-ply forced case. At 2/3/4,
-    /// discount 2 was best: 14,521,753 before pawns and 14,466,733 with them,
-    /// against 16,527,161 term-off, a 12.5% net win driven by the biggest cases.
-    /// Some cases get worse (`m9-a` 2,014,415 to 2,922,494, `m12-c` 115,917 to
-    /// 296,093); that is the accepted trade, not a regression. The 3/5/7 sweep
-    /// also chose 2, 16,375,561 to 12,993,347.
-    ///
-    /// Pawns are covered too. Their checking squares are the attacker's pawn
-    /// attacks from its own king, and reachability uses the defender pawn's push
-    /// targets, not its attack set, because pawns attack diagonally but move
-    /// straight; promotions are excluded. Measured: `m12-b` -33%, `corpus_111`
-    /// -2.9%, `dense-13` -2.8%, total -0.38%. The hypothesis that motivated it
-    /// failed: it was added to fix the `m9-a` and `m12-c` regressions, and those
-    /// did not move.
-    ///
-    /// Both outcomes are recorded. A success sets the exact distance; a failure
-    /// raises `failed_depth` to the horizon just searched, since searching the
-    /// same position again no deeper cannot find anything new. A failure under a
-    /// narrowed horizon yields a correspondingly weaker bound, which is safe:
-    /// it simply permits fewer future hits.
-    ///
-    /// A node whose remaining horizon is below the position's minimum cache
-    /// horizon is not inserted at all, whether it succeeded or failed. This is
-    /// safe by invariant I3: a later query for the same position simply misses
-    /// and searches again, returning the same answer. It costs time only, and
-    /// it keeps the table's largest and least valuable rows — the shallowest
-    /// horizons — out of memory.
-    ///
-    /// A `GameStatus::Won` board means the side to move is checkmated, which is
-    /// a solution only when the defender is the one mated: on an alpha node it
-    /// is the mating side that has been mated, which loses the line rather than
-    /// winning it. A `GameStatus::Drawn` board covers stalemate, where the
-    /// defender is not mated, so it is not a solution.
-    ///
-    /// On abort, the memo insert is skipped: omitting it costs a re-search and
-    /// never a wrong answer, whereas inserting would record a false
-    /// `failed_depth` for a node abandoned mid-search.
-    ///
-    /// In forced mode an alpha node considers only checking moves. The
-    /// `check_masks` superset is used as a cheap prefilter: any check the side
-    /// to move can give has its destination in `dests` or its source in
-    /// `sources`, so no check is missed. Because the superset also admits
-    /// quiet moves, each generated move is additionally tested for actually
-    /// giving check after it is played. The mask alone would be unsound here:
-    /// unlike at the final ply, where a `GameStatus::Won` test filters the
-    /// extras, there is no later test to reject a quiet move. A quiet move is
-    /// simply not part of the all-checks search, so the distance returned is
-    /// the shortest all-checks mate rather than the shortest mate.
-    ///
-    /// The per-move `board.clone()` is required because `cozy-chess` provides
-    /// no `unmake`; `Board` is 104 bytes, so the cost is irreducible in the
-    /// hot path.
-    ///
-    /// `ply` is the distance from the root of the current iteration: the
-    /// driver passes 0, recursive calls pass `ply + 1`, and callers outside
-    /// the progress-reporting search pass `UNTRACKED_PLY`.
+    /// The alpha branch narrows the horizon once a mate at `min_d` is in
+    /// hand — a sibling scoring `>= min_d` only needs horizon `min_d - 1` —
+    /// safe because a shorter mate always needs *less* horizon, never more.
     pub(crate) fn eval_node(
         &self,
         board: &Board,
@@ -573,9 +643,15 @@ impl Position {
         self.nodes.set(nodes);
         if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
             self.published_nodes.store(nodes, Ordering::Relaxed);
-            if let Some(deadline) = self.deadline {
+            if let Some(deadline) = self.reconstruction_deadline.get() {
                 if Instant::now() >= deadline {
                     self.running.store(false, Ordering::Relaxed);
+                }
+            } else if !self.aborted.get() {
+                if let Some(deadline) = self.deadline {
+                    if Instant::now() >= deadline {
+                        self.running.store(false, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -606,6 +682,7 @@ impl Position {
                     self.publish_progress(ply, 0, moves.len() as u64);
                 }
                 let mut min_d = usize::MAX;
+                let mut best_move: Option<Move> = None;
                 if !moves.is_empty() {
                     let first_mv = moves[0];
                     if tracked {
@@ -626,6 +703,7 @@ impl Position {
                         if let Some(d) = outcome {
                             if d < min_d {
                                 min_d = d;
+                                best_move = Some(first_mv);
                             }
                         }
                     }
@@ -645,7 +723,7 @@ impl Position {
                         })
                         .collect();
                     use rayon::prelude::*;
-                    let results: Vec<(Option<usize>, Self)> = tail_work
+                    let results: Vec<(Move, Option<usize>, Self)> = tail_work
                         .into_par_iter()
                         .map(|(mv, child_opt, worker)| {
                             if tracked {
@@ -674,16 +752,22 @@ impl Position {
                             } else {
                                 None
                             };
-                            (outcome, worker)
+                            (mv, outcome, worker)
                         })
                         .collect();
-                    for (outcome, worker) in results {
+                    for (mv, outcome, worker) in results {
                         self.absorb_stats(&worker);
                         if let Some(d) = outcome {
                             if d < min_d {
                                 min_d = d;
+                                best_move = Some(mv);
                             }
                         }
+                    }
+                }
+                if !self.aborted.get() {
+                    if let Some(mv) = best_move {
+                        self.record_killer(ply, mv);
                     }
                 }
                 if min_d == usize::MAX {
@@ -692,49 +776,35 @@ impl Position {
                     Some(min_d + 1)
                 }
             } else {
-                let mut min_d = usize::MAX;
-                let mut done = 0u64;
-                let evaluate = |mv: Move| {
-                    if tracked {
-                        done += 1;
-                        self.published_done[ply].store(done, Ordering::Relaxed);
-                        for deeper in (ply + 1)..PROGRESS_PLIES {
-                            self.published_total[deeper].store(0, Ordering::Relaxed);
-                        }
-                    }
-                    let mut child = board.clone();
-                    child.play_unchecked(mv);
-                    if self.forced && child.checkers().is_empty() {
-                        return;
-                    }
-                    let horizon = if min_d == usize::MAX {
-                        remaining - 1
-                    } else {
-                        min_d.saturating_sub(1)
-                    };
-                    let timed = self.profile_root && ply == 0;
-                    let started = timed.then(Instant::now);
-                    let outcome = self.eval_node(&child, false, horizon, cache, ply + 1);
-                    if let Some(t) = started {
-                        self.root_profile.borrow_mut().push((mv, t.elapsed()));
-                    }
-                    if let Some(d) = outcome {
-                        if d < min_d {
-                            min_d = d;
-                        }
-                    }
-                };
-                if tracked {
-                    let mut total = 0usize;
-                    self.for_each_alpha_move(board, remaining, |_| total += 1);
-                    self.publish_progress(ply, 0, total as u64);
-                }
-                self.for_each_alpha_move(board, remaining, evaluate);
-                if min_d == usize::MAX {
-                    None
+                let (result, best_move) = if ply < MAX_KILLER_PLY {
+                    let mut buf = self.move_bufs[ply].borrow_mut();
+                    let move_count = self.ordered_alpha_moves(board, remaining, ply, &mut buf[..]);
+                    self.search_alpha_children(
+                        board,
+                        remaining,
+                        ply,
+                        cache,
+                        tracked,
+                        &buf[..move_count],
+                    )
                 } else {
-                    Some(min_d + 1)
+                    let mut local = [KILLER_SENTINEL; MAX_LEGAL_MOVES];
+                    let move_count = self.ordered_alpha_moves(board, remaining, ply, &mut local);
+                    self.search_alpha_children(
+                        board,
+                        remaining,
+                        ply,
+                        cache,
+                        tracked,
+                        &local[..move_count],
+                    )
+                };
+                if !self.aborted.get() {
+                    if let Some(mv) = best_move {
+                        self.record_killer(ply, mv);
+                    }
                 }
+                result
             }
         } else {
             let mut max_d = 0;
@@ -835,11 +905,7 @@ impl Position {
                     }
                 }
             }
-            if all_win {
-                Some(max_d + 1)
-            } else {
-                None
-            }
+            if all_win { Some(max_d + 1) } else { None }
         };
 
         let existing = cache.get(key);
@@ -903,14 +969,10 @@ impl Position {
         (distance, ok)
     }
 
-    /// Returns the forced-mate distance in plies, reporting progress via the
-    /// callback as the iterative-deepening search proceeds.
-    ///
-    /// The callback receives a [`ProgressEvent::DepthStarted`] before each
-    /// depth is searched and a [`ProgressEvent::DepthFinished`] after it
-    /// completes. The search stops at the first depth that yields a value, so
-    /// no events are emitted for depths beyond the mate distance. The result
-    /// is identical to [`Position::mate_distance`].
+    /// Returns the forced-mate distance in plies, emitting
+    /// [`ProgressEvent::DepthStarted`]/`DepthFinished` per depth up to and
+    /// including the one that yields a value; same result as
+    /// [`Position::mate_distance`].
     pub fn mate_distance_with_progress(
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
@@ -919,30 +981,18 @@ impl Position {
         self.search_distance_with_progress(&cache, Some(&mut on_progress))
     }
 
-    /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
-    /// one memo, and returns the forced-mate distance in plies.
+    /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2,
+    /// sharing one memo, and returns the forced-mate distance in plies.
     ///
-    /// The first horizon that yields a value is the exact minimum: at horizon
-    /// `d` the search returns `Some(v)` with `v <= d`, the previous iteration at
-    /// `d - 2` returned `None`, so nothing shorter exists, and distances from an
-    /// alpha root are odd. Hence `v == d`; no minimality check is needed.
-    ///
-    /// Sharing the memo across iterations is what makes this cheap and is sound
-    /// because the memo holds only exact distances, which are horizon-
-    /// independent: a value proven at a shallower horizon is valid at a deeper
-    /// one.
+    /// The first horizon to yield `Some(v)` is exact: the previous (shorter)
+    /// iteration returned `None` and alpha-root distances are odd, so `v == d`.
     pub(crate) fn search_distance(&self, cache: &Memo) -> Option<usize> {
         self.search_distance_with_progress(cache, None)
     }
 
-    /// Iteratively deepens from horizon 1 to `max_ply` in steps of 2, sharing
-    /// one memo, and returns the forced-mate distance in plies, reporting
-    /// progress via the optional callback.
-    ///
-    /// The callback, if present, receives a [`ProgressEvent::DepthStarted`]
-    /// before each depth is searched and a [`ProgressEvent::DepthFinished`]
-    /// after it completes. The search stops at the first depth that yields a
-    /// value, so no events are emitted for depths beyond the mate distance.
+    /// As [`Position::search_distance`], reporting progress via the
+    /// optional callback: a [`ProgressEvent::DepthStarted`]/`DepthFinished`
+    /// pair per depth searched, up to and including the one that succeeds.
     fn search_distance_with_progress(
         &self,
         cache: &Memo,
@@ -983,17 +1033,10 @@ impl Position {
     }
 
     /// Returns one optimal forced-mate line, or `None` if there is no forced
-    /// mate within `max_ply`.
-    ///
-    /// Walks a single line greedily from the root rather than enumerating the
-    /// whole solution set, which is exponential in the number of defender moves
-    /// and makes this the only viable way to obtain one line at depth.
-    ///
-    /// One memo is shared across the whole walk, as in [`Position::solution_graph`].
-    /// At a mating-side node the first child whose distance is exactly one less
-    /// than the node's is taken; at a defender node any child that has a
-    /// distance at all is taken. The line ends when the distance reaches 0,
-    /// which is checkmate.
+    /// mate within `max_ply`. Walks a single line greedily rather than
+    /// enumerating the whole (exponential) solution set: at a mating-side
+    /// node the first child one ply shorter is taken; at a defender node
+    /// any child with a distance is taken, until mate (0).
     pub fn principal_variation(&self) -> Option<Vec<Move>> {
         self.principal_variation_impl(None)
     }
@@ -1019,44 +1062,57 @@ impl Position {
             None => self.search_distance_with_progress(&cache, None),
         };
         let root_distance = root_distance?;
-        self.walk_pv(&cache, &self.board, root_distance, true)
+        self.resume_for_reconstruction();
+        let pv = self.walk_pv(&cache, &self.board, root_distance, true);
+        self.stop_reconstruction();
+        if pv.is_none() {
+            self.unresolved_proof.set(Some(root_distance));
+        }
+        pv
     }
 
-    /// The principal variation beginning with `first`, or `None` if that move
-    /// does not achieve the position's minimum mate distance.
-    ///
-    /// Used for UCI `MultiPV`: every optimal root move needs its own line, and
-    /// they all carry the same score, because every move listed is equally
-    /// optimal. Each call performs its own search so that the public API does
-    /// not expose the crate-private memo type; the cost is one search per
-    /// root move rather than sharing a warm cache, which is acceptable because
-    /// `MultiPV` applies to a handful of optimal moves on a position where a
-    /// mate has already been found quickly.
+    /// The principal variation beginning with `first`, or `None` if it does
+    /// not achieve the minimum mate distance. Used for UCI `MultiPV`: each
+    /// optimal root move needs its own line, searched independently rather
+    /// than sharing a warm cache, fine since only a few moves are involved.
     pub fn principal_variation_from(&self, first: Move) -> Option<Vec<Move>> {
         let cache = self.memo_for();
         let root_distance = self.search_distance_with_progress(&cache, None)?;
+        self.resume_for_reconstruction();
         let mut child = self.board.clone();
         child.play_unchecked(first);
-        if self.forced && child.checkers().is_empty() {
-            return None;
-        }
-        let memoised = cache
-            .get(child.hash())
-            .and_then(|entry| entry.exact)
-            .map(|exact| exact as usize);
-        let value = match memoised {
-            Some(v) => Some(v),
-            None => self.eval_node(&child, false, root_distance - 1, &cache, UNTRACKED_PLY),
+        let result = if self.forced && child.checkers().is_empty() {
+            None
+        } else {
+            let memoised = cache
+                .get(child.hash())
+                .and_then(|entry| entry.exact)
+                .map(|exact| exact as usize);
+            let value = match memoised {
+                Some(v) => Some(v),
+                None => self.eval_node(&child, false, root_distance - 1, &cache, UNTRACKED_PLY),
+            };
+            if value != Some(root_distance - 1) {
+                None
+            } else {
+                let mut line = vec![first];
+                match self.walk_pv(&cache, &child, root_distance - 1, false) {
+                    Some(rest) => {
+                        line.extend(rest);
+                        Some(line)
+                    }
+                    None => None,
+                }
+            }
         };
-        if value != Some(root_distance - 1) {
-            return None;
-        }
-        let mut line = vec![first];
-        let rest = self.walk_pv(&cache, &child, root_distance - 1, false)?;
-        line.extend(rest);
-        Some(line)
+        self.stop_reconstruction();
+        result
     }
 
+    /// Replays a proven distance move by move, re-deriving each child's
+    /// exact value from `cache`, falling back to [`Position::eval_node`] on
+    /// a cache miss. Returns `None` if no child with the expected distance
+    /// is found: horizon-based eviction can legitimately have dropped it.
     fn walk_pv(
         &self,
         cache: &Memo,
@@ -1122,8 +1178,7 @@ impl Position {
                     false
                 });
             }
-            let (mv, child, value) =
-                chosen.expect("a node with a distance always has a following child");
+            let (mv, child, value) = chosen?;
             line.push(mv);
             board = child;
             distance = value;
@@ -1164,39 +1219,30 @@ impl Position {
         }
     }
 
-    /// Returns the forced-mate distance in plies together with every root move
-    /// that achieves it, or `None` if there is no forced mate within `max_ply`.
-    ///
-    /// All returned moves are equally good: each mates in exactly the same
-    /// number of plies, which is the minimum, so the distance is reported once
-    /// for the whole set rather than per move.
-    ///
-    /// Only the root is expanded, so this costs one search plus one ply of
-    /// re-evaluation, unlike [`Position::for_each_solution`], whose cost is
-    /// exponential in the number of defender moves.
+    /// Returns the forced-mate distance in plies with every root move that
+    /// achieves it, or `None` if none within `max_ply`. Only the root is
+    /// expanded — one search plus one ply — unlike
+    /// [`Position::for_each_solution`], exponential in defender moves.
     pub fn best_moves(&self) -> Option<(usize, Vec<Move>)> {
         self.best_moves_with_progress(|_| {})
     }
 
-    /// Returns the forced-mate distance in plies and every root move achieving
-    /// it, reporting search progress via the callback.
+    /// Returns the forced-mate distance in plies and every root move
+    /// achieving it, reporting progress via the callback; identical result
+    /// to [`Position::best_moves`].
     ///
-    /// The callback is driven by the iterative deepening described on
-    /// [`Position::mate_distance_with_progress`]. The result is identical to
-    /// [`Position::best_moves`]; sharing one memo between the search and the
-    /// root expansion is what keeps the second phase to a single ply of work.
-    ///
-    /// When `threads > 1` (set via [`Position::with_threads`]), the second
-    /// phase (re-evaluating each root move at the proven distance) runs in
-    /// parallel using Rayon work-stealing. The first phase (iterative deepening
-    /// to find the distance) is always sequential. Node counts at `threads > 1`
-    /// are not reproducible; use `threads = 1` for regression measurement.
+    /// When `threads > 1` (via [`Position::with_threads`]), the second
+    /// phase (re-evaluating each root move) runs in parallel; the first
+    /// phase (finding the distance) is always sequential. Node counts at
+    /// `threads > 1` are not reproducible — use `threads = 1` for
+    /// regression measurement.
     pub fn best_moves_with_progress(
         &self,
         mut on_progress: impl FnMut(ProgressEvent),
     ) -> Option<(usize, Vec<Move>)> {
         let cache = Arc::new(self.memo_for());
         let root_distance = self.search_distance_with_progress(&cache, Some(&mut on_progress))?;
+        self.resume_for_reconstruction();
 
         let mut work: Vec<(Move, Self)> = Vec::new();
         if self.forced {
@@ -1247,6 +1293,10 @@ impl Position {
             }
             self.absorb_stats(&worker);
         }
+        self.stop_reconstruction();
+        if best.is_empty() {
+            self.unresolved_proof.set(Some(root_distance));
+        }
         Some((root_distance, best))
     }
 
@@ -1276,12 +1326,9 @@ impl Default for Position {
     }
 }
 
-/// Peak resident set size of the current process in megabytes.
-///
-/// Reads `VmHWM` from `/proc/self/status`, which is the kernel's high-water
-/// mark: the maximum RSS the process has reached, not its current value.
-/// Returns 0 if the file cannot be read, so non-Linux platforms degrade
-/// quietly.
+/// Peak resident set size of the current process in megabytes. Reads
+/// `VmHWM` from `/proc/self/status`, the kernel's high-water mark, not the
+/// current value. Returns 0 if unreadable, so non-Linux degrades quietly.
 fn peak_rss_mb() -> usize {
     read_vm_hwm_kb().map(|kb| kb / 1024).unwrap_or(0)
 }
@@ -1297,13 +1344,10 @@ fn read_vm_hwm_kb() -> Option<usize> {
     None
 }
 
-/// Counts pseudo-legal move destinations for each attacker piece.
-///
-/// Returns the type of piece that gives a **direct** check if `mv` is played,
-/// or `None` if the move does not give a direct check to `att_king`.
-///
-/// Only direct checks are detected (the moving piece attacks the king from
-/// its destination).  Discovery checks are deferred to a later sort term.
+/// Returns the piece type that gives a **direct** check if `mv` is played,
+/// or `None` otherwise. Only direct checks are detected (the moving piece
+/// attacks the king from its destination); discovered checks are deferred
+/// to a later sort term.
 fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> Option<Piece> {
     let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
     let piece = mv.promotion.or_else(|| board.piece_on(mv.from))?;
@@ -1317,20 +1361,12 @@ fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> 
         Piece::Pawn => get_pawn_attacks(att_king, att).has(mv.to),
         Piece::King => false,
     };
-    if checks {
-        Some(piece)
-    } else {
-        None
-    }
+    if checks { Some(piece) } else { None }
 }
 
 /// The squares from which each piece type would check the attacking king,
-/// computed once per defender node.
-///
-/// Grouped into named fields rather than passed as five positional `BitBoard`
-/// arguments: transposing two of those at the call site would compile, and
-/// because these values only affect move ordering, no test would fail. The
-/// symptom would be a node-count drift indistinguishable from noise.
+/// computed once per defender node. Grouped into named fields rather than
+/// positional `BitBoard` arguments, since swapping two would compile silently.
 struct CheckSources {
     knight: BitBoard,
     bishop: BitBoard,
@@ -1387,14 +1423,10 @@ fn sets_up_check(mv: Move, board: &Board, occ: BitBoard, sources: &CheckSources)
     }
 }
 
-/// Returns `(total, per_square)` where `per_square[sq as usize]` is the
-/// count for the piece at `sq`. Pieces at empty squares return 0. The count
-/// is used by the weighted defender sort to order captures by the mobility
-/// of the piece being removed: capturing a high-mobility piece eliminates
-/// more of the attacker's future options than capturing a low-mobility one.
-///
-/// Pins and king safety are ignored; pseudo-legal counts are good enough for
-/// ordering and avoid the full legal-move-generation overhead.
+/// Returns `(total, per_square)`, pseudo-legal move counts used by the
+/// weighted defender sort: capturing a high-mobility piece removes more of
+/// the attacker's future options. Pins and king safety are ignored; legal
+/// generation would be unnecessary overhead for ordering only.
 fn att_move_counts(board: &Board, att: Color) -> (u32, [u16; 64]) {
     let occ = board.occupied();
     let not_att = !board.colors(att);
@@ -1443,25 +1475,15 @@ fn att_move_counts(board: &Board, att: Color) -> (u32, [u16; 64]) {
     (total, counts)
 }
 
-/// A reusable search memo for a single worker thread.
-///
-/// Obtain one via [`Position::new_cache`] and pass it to
-/// [`Position::mate_distance_cached`] or [`Position::check_line_cached`].
-/// A single `PositionCache` may be reused across many positions: entries are
-/// proven facts (exact mate distance, or proven-no-mate-within-N bounds) keyed
-/// by Zobrist hash, so a hit from an earlier position is still valid for any
-/// later position that reaches the same board.
+/// A reusable search memo for a single worker thread, obtained via
+/// [`Position::new_cache`]. Entries are proven facts keyed by Zobrist hash,
+/// so a hit from an earlier position is valid for any later one.
 pub struct PositionCache(FixedTable);
 
 impl Position {
-    /// Allocates a fresh cache sized according to this position's `--memo-mb`
-    /// setting. Pass the result to [`mate_distance_cached`] or
-    /// [`check_line_cached`] and reuse it across positions on the same thread.
-    ///
-    /// Note on memory: with N concurrent workers each holding a cache, the
-    /// address-space reservation is `N * memo_mb`. Because [`zeroed_slots`]
-    /// uses `alloc_zeroed` + `MADV_HUGEPAGE`, resident memory only tracks pages
-    /// actually touched — far less than the full reservation.
+    /// Allocates a fresh cache sized to this position's `--memo-mb` setting.
+    /// Reuse it across positions on the same thread via
+    /// [`mate_distance_cached`] or [`check_line_cached`].
     pub fn new_cache(&self) -> PositionCache {
         PositionCache(self.memo_for())
     }
@@ -1705,12 +1727,9 @@ mod tests {
         );
     }
 
-    /// Every mating-side move of a forced principal variation must give check,
-    /// and `verify_line` must accept the line the search produced.
-    ///
-    /// The second assertion is the valuable one: `verify_line` implements the
-    /// all-checks rule independently of the search, so agreement between them is
-    /// the real invariant. They disagreed before the per-move check test existed.
+    /// Every mating-side move of a forced principal variation must give
+    /// check, and `verify_line` must independently accept the same line —
+    /// agreement between the two is the real invariant being tested.
     #[test]
     fn forced_principal_variations_are_all_checks_and_verify() {
         let cases = [
@@ -1772,13 +1791,8 @@ mod tests {
         assert!(p.was_truncated());
     }
 
-    /// THE IMPORTANT ONE. A truncated search must not leave false facts behind.
-    /// A separate, unbudgeted `Position` on the same FEN must reach the same
-    /// answer it would have reached with no truncated run having happened.
-    ///
-    /// The memo is per-search today, so this test cannot observe cross-Position
-    /// poisoning; it is the shape of the assertion that matters — it will
-    /// strengthen automatically once tables are shared.
+    /// A truncated search must not leave false facts behind: a separate,
+    /// unbudgeted `Position` on the same FEN must reach the same answer.
     #[test]
     fn truncation_does_not_poison_a_later_search() {
         let fen = "8/4k3/7R/R7/8/8/8/K7 w - - 0 1";
@@ -1786,6 +1800,62 @@ mod tests {
         let _ = truncated.mate_distance();
         let clean = Position::new(fen.to_string(), 5);
         assert_eq!(clean.mate_distance(), Some(3), "mate in 2 is 3 plies");
+    }
+
+    /// Regression pin: a non-aborted search must leave
+    /// `reconstruction_deadline` untouched. Arming it unconditionally once
+    /// turned `best_moves_with_progress`'s root-move enumeration into a
+    /// false "search truncated" report on positions whose enumeration alone
+    /// outran [`RECONSTRUCTION_BUDGET`].
+    #[test]
+    fn resume_for_reconstruction_is_a_noop_for_a_search_that_completed_normally() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let _ = p.mate_distance();
+        assert!(!p.was_truncated());
+        p.resume_for_reconstruction();
+        assert!(
+            p.reconstruction_deadline.get().is_none(),
+            "a non-aborted search must not arm a reconstruction budget"
+        );
+    }
+
+    /// The other half of the gate: a search that genuinely was stopped
+    /// externally must still get its budget armed, so PV reconstruction can
+    /// re-derive evicted memo entries; and once reconstruction is done,
+    /// `stop_reconstruction` must clear the budget so it cannot govern
+    /// anything that runs on the same `Position` afterwards.
+    #[test]
+    fn resume_for_reconstruction_arms_only_after_a_genuine_stop_and_disarms_after() {
+        let fen = "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1";
+        let flag = Arc::new(AtomicBool::new(false));
+        let p = Position::new(fen.to_string(), 13).with_stop_flag(flag);
+        let _ = p.mate_distance();
+        assert!(p.was_truncated());
+
+        p.resume_for_reconstruction();
+        assert!(
+            p.reconstruction_deadline.get().is_some(),
+            "a genuinely stopped search must have its budget armed"
+        );
+
+        p.stop_reconstruction();
+        assert!(
+            p.reconstruction_deadline.get().is_none(),
+            "the budget must not outlive the reconstruction attempt that armed it"
+        );
+    }
+
+    /// Pins that `walk_pv` returns `None` rather than panicking when PV
+    /// reconstruction cannot consult the memo (simulated via a cleared
+    /// `running` flag and an empty cache) — the `expect` this replaced
+    /// would have aborted the whole process, since `panic = "abort"` is set.
+    #[test]
+    fn walk_pv_returns_none_instead_of_panicking_when_the_memo_cannot_be_consulted() {
+        let p = Position::new(MATE_IN_4_FEN.to_string(), 7);
+        let root_distance = p.mate_distance().expect("forced mate");
+        p.running.store(false, Ordering::Relaxed);
+        let empty_cache = p.memo_for();
+        assert_eq!(p.walk_pv(&empty_cache, &p.board, root_distance, true), None);
     }
 
     #[test]

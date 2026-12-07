@@ -1,21 +1,19 @@
 //! Writers for the three solution output formats.
 //!
-//! Each writer takes an `impl std::io::Write` so the library performs no file
-//! I/O of its own; the caller owns the destination. The `lines` writer builds
-//! on `for_each_solution`, which streams and keeps memory flat. The `pgn`
-//! writer walks the tree with the engine's own search and one shared memo.
-//! Only `dot` needs the DAG, because it is the only format that merges
-//! transpositions.
+//! Each writer takes an `impl std::io::Write`; the caller owns the
+//! destination. `lines` streams via `for_each_solution`; `pgn` walks the
+//! tree with one shared memo; only `dot` merges transpositions.
 
+use crate::mate_finder::constants::UNTRACKED_PLY;
 use crate::mate_finder::graph::SolutionGraph;
 use crate::mate_finder::memo::Memo;
-use crate::mate_finder::position::{Position, UNTRACKED_PLY};
+use crate::mate_finder::position::Position;
 use crate::mate_finder::types::{ChessLines, ChessMoves};
+#[cfg(test)]
+use cozy_chess::GameStatus;
 use cozy_chess::util::display_san_move;
 #[cfg(test)]
 use cozy_chess::util::parse_san_move;
-#[cfg(test)]
-use cozy_chess::GameStatus;
 use cozy_chess::{Board, Move};
 use std::io::Write;
 #[cfg(test)]
@@ -32,35 +30,10 @@ pub fn write_lines<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()>
 }
 
 /// Writes the complete solution tree as one PGN game using RAV (Recursive
-/// Annotation Variation) for the alternatives.
-///
-/// PGN RAV is a tree format, so transpositions are not merged; the output is
-/// the same size as the line list. The FEN and `SetUp "1"` tags are emitted
-/// together, as PGN requires, and the result is `*` because a forced mate is
-/// not a game result.
-///
-/// Only moves that lead to a forced mate are emitted, matching the line list.
-/// At a mating-side node a move is kept only if the child's distance is
-/// exactly one less; at a defender node a move is kept if the child has any
-/// distance at all. The edge rules mirror `collect_solutions` exactly.
-///
-/// Moves are emitted in deterministic order: at each node the moves are sorted
-/// by their UCI string, so the output is reproducible.
-///
-/// Memory differs from the `lines` writer. `lines` streams through
-/// `for_each_solution` and keeps memory flat; this writer keeps one memo for the
-/// whole walk, so memory grows with the number of positions the walk evaluates.
-/// Output is unbounded in both cases. Only `dot` merges transpositions, so for
-/// deep mates it is the format to use.
-///
-/// One memo is created here and threaded through the whole walk, so each
-/// position is searched at most once. Creating a fresh memo per node would run
-/// a complete iterative-deepening search for every node, which is unusable on a
-/// deep mate.
-///
-/// The walk calls `Position::search_distance` and `Position::eval_node`, the
-/// same search as every other format, so it inherits check-only generation at
-/// the final ply and capture-first ordering at defender nodes.
+/// Annotation Variation), matching `collect_solutions`'s edge rules
+/// exactly. One shared memo is threaded through the walk so no position
+/// is searched twice; memory grows with positions visited, unlike `lines`
+/// (flat) or `dot` (merges transpositions, the format for deep mates).
 pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
     let fen = pos.board.to_string();
     writeln!(out, "[FEN \"{}\"]", fen)?;
@@ -76,15 +49,9 @@ pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
 }
 
 /// Recursively writes the PGN movetext for the subtree rooted at `board`.
-///
-/// `ply` is the 0-based ply index of the first move in this subtree. The
-/// mating side plays on even plies (White in standard PGN numbering) and the
-/// defender on odd plies.
-///
-/// `to_mate` is this node's distance, which the parent already knows because it
-/// is the `child_value` the parent followed. `cache` is the single shared memo,
-/// so no node is searched again; `pos.eval_node` performs the lookup and, on a
-/// miss, one bounded search with the engine's normal move ordering.
+/// `ply` is this subtree's first move's 0-based index (even = mating
+/// side). `to_mate` is the node's distance, already known to the caller;
+/// `cache` is the shared memo, so `pos.eval_node` only searches on a miss.
 fn write_pgn_tree<W: Write>(
     pos: &Position,
     out: &mut W,
@@ -93,7 +60,7 @@ fn write_pgn_tree<W: Write>(
     to_mate: usize,
     cache: &Memo,
 ) -> std::io::Result<()> {
-    let is_alpha = ply.is_multiple_of(2);
+    let is_alpha = ply % 2 == 0;
     let move_num = ply / 2 + 1;
 
     let mut children: Vec<(String, Board, Move)> = Vec::new();
@@ -156,15 +123,10 @@ fn write_pgn_tree<W: Write>(
     Ok(())
 }
 
-/// Writes the solution DAG in Graphviz DOT format.
-///
-/// One node per distinct position, labelled with its distance to mate. One
-/// edge per move, labelled in SAN. This is the only writer that merges
-/// transpositions, which is what makes it tractable for deep mates where the
-/// line count is exponential in the number of defender moves.
-///
-/// The root position is node `0`. Mate positions (distance 0) are rendered
-/// with a filled style.
+/// Writes the solution DAG in Graphviz DOT format: one node per distinct
+/// position (labelled with distance to mate), one edge per move (labelled
+/// in SAN). The only writer that merges transpositions, so it stays
+/// tractable for deep mates where the line count is exponential.
 pub fn write_dot<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
     let graph = pos
         .solution_graph()
@@ -203,21 +165,10 @@ pub fn write_dot_graph<W: Write>(out: &mut W, graph: &SolutionGraph) -> std::io:
 #[cfg(test)]
 type PgnSnapshot = (Vec<Move>, Board, Option<(Vec<Move>, Board)>);
 
-/// Recovers the set of lines encoded in a PGN RAV movetext by walking the
-/// tree and parsing each SAN token with `parse_san_move`.
-///
-/// A RAV is an alternative to the move immediately preceding it, so `(` must
-/// rewind to the position before that move rather than continuing from the
-/// position after it. The whole line is saved and reassigned on both `(` and
-/// `)`, because a variation rewinds first and then appends, which truncation
-/// alone cannot undo. Nesting works because `)` restores the state captured on
-/// the matching `(`, so the enclosing line continues from the right place.
-///
-/// Every leaf is a mate by construction: the writer only descends while a
-/// distance remains. A line is therefore recorded only when the board is won.
-///
-/// The movetext is everything after the tag section and before the final
-/// result marker. Returns `None` if any SAN token fails to parse.
+/// Recovers the set of lines encoded in a PGN RAV movetext, by walking the
+/// tree and parsing each SAN token. A RAV rewinds to before the move it
+/// follows, then appends; nesting works because `)` restores the state
+/// captured on the matching `(`. Every leaf is a mate by construction.
 #[cfg(test)]
 fn parse_pgn_lines(fen: &str, movetext: &str) -> Option<ChessLines> {
     let mut board = Board::from_str(fen).ok()?;

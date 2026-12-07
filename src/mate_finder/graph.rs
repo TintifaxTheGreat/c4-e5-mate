@@ -1,6 +1,7 @@
 use super::checks::check_masks;
+use super::constants::UNTRACKED_PLY;
 use super::memo::{IdentityHasher, Memo};
-use super::position::{Position, UNTRACKED_PLY};
+use super::position::Position;
 use cozy_chess::{Board, GameStatus, Move};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -31,22 +32,10 @@ pub struct SolutionGraph {
 }
 
 impl Position {
-    /// Builds the solution DAG, or returns `None` if there is no forced mate
-    /// within `max_ply`.
-    ///
-    /// Every position reachable on optimal play is one node, so transpositions
-    /// — the same position reached by different move orders — are merged. This
-    /// is a deep, sparse-endgame optimisation rather than a general one: on
-    /// K+R mate in 12 it reduces 2,013,121 lines to 3,103 nodes (about 649×),
-    /// and on K+2B mate in 14 it reduces more than 214 million lines to 30,857
-    /// nodes. On shallow positions it can be no help at all: a heavy middlegame
-    /// `#4` has 10,543 lines but 12,116 nodes, slightly larger. The flat line
-    /// output therefore remains the default.
-    ///
-    /// The walk mirrors `collect_solutions`: a mating-side node follows only
-    /// children whose distance is exactly one less, and a defender node follows
-    /// every child whose distance is at most one less. Distance strictly
-    /// decreases along every edge, so the graph is acyclic.
+    /// Builds the solution DAG, or `None` if there is no forced mate
+    /// within `max_ply`. Every reachable position is one node, so
+    /// transpositions merge; the walk mirrors `collect_solutions`, and
+    /// distance strictly decreases along every edge.
     pub fn solution_graph(&self) -> Option<SolutionGraph> {
         let cache = self.memo_for();
         let root_distance = self.search_distance(&cache)?;
@@ -64,11 +53,8 @@ impl Position {
     }
 
     /// Adds `board` and everything reachable from it on optimal play to
-    /// `graph`, returning the node index for `board`.
-    ///
-    /// A position already in `index` is not expanded again; that is what merges
-    /// transpositions. The node is inserted before its children are visited, so
-    /// a repeat arrival returns the existing index.
+    /// `graph`, returning its node index. A position already in `index`
+    /// is not expanded again, which is what merges transpositions.
     fn build_graph_node(
         &self,
         board: &Board,

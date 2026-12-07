@@ -1,36 +1,17 @@
+use super::constants::{
+    BAR_WIDTH, BLOCK_WIDTH, MAX_GROWTH_FACTOR, MIN_FIT_POINTS, MIN_GROWTH_FACTOR, REPAINT_INTERVAL,
+};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// How often the repainter thread wakes to redraw the bar.
-const REPAINT_INTERVAL: Duration = Duration::from_millis(200);
-
 /// A progress bar for the iterative-deepening search, drawn in place on
-/// stderr.
-///
-/// The display never asserts a percentage or a remaining time. The reason is
-/// structural, not a tuning problem: on a measured position the final depth
-/// was 97% of the runtime and 36x the previous depth, so a total extrapolated
-/// from completed depths is meaningless, and the estimator cannot learn
-/// anything during the depth that matters. What is shown instead is the
-/// current depth out of `max_ply` and the real elapsed time, both of which
-/// are facts.
-///
-/// The calling thread blocks inside the search for the whole of the final
-/// depth, so event callbacks alone would freeze the display exactly when it
-/// matters. Instead the event methods only update shared state, and a
-/// repainter thread wakes every `REPAINT_INTERVAL` to read that state and
-/// redraw. The thread is the sole writer to stderr during the search;
-/// [`Progress::finish`] stops and joins it before clearing the line and
-/// printing the summary, so no frame can arrive after the summary. The
-/// animation advances once per repaint, from a frame counter the thread owns,
-/// so motion proves liveness regardless of clock jitter.
-///
-/// Drawing is enabled only when stderr is a terminal, to keep piped and
-/// logged output clean. The thread is started lazily on the first event, so a
-/// bar that is disabled, or never receives an event, never creates one.
+/// stderr. Shows the current depth and real elapsed time, never a
+/// percentage or ETA — the final depth dominates the runtime by a large,
+/// unpredictable multiple, so no estimate from completed depths means
+/// anything. Drawing is enabled only when stderr is a terminal.
 pub struct Progress {
     label: String,
     max_ply: usize,
@@ -49,12 +30,9 @@ pub struct Progress {
     levels: Vec<(Arc<AtomicU64>, Arc<AtomicU64>)>,
 }
 
-/// The facts the display shows for the search: the real wall time since the
-/// search began, and the animation position.
-///
-/// `elapsed` is the real wall time since the search began. `phase` selects the
-/// animation position; the repainter thread overwrites it with its own frame
-/// counter so the block advances on every repaint.
+/// The facts the display shows: `elapsed` is real wall time since the
+/// search began; `phase` is the animation position, overwritten by the
+/// repainter thread's own frame counter each repaint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Prediction {
     pub elapsed: Duration,
@@ -86,14 +64,9 @@ struct Painter {
 
 impl Painter {
     /// Starts a repainter thread that redraws `snapshot` every
-    /// `REPAINT_INTERVAL`. A state update wakes the thread only so it can see
-    /// a stop promptly; it does not force an extra repaint, which keeps runs
-    /// shorter than one interval from flickering a frame that the summary
-    /// immediately erases.
-    ///
-    /// `shown_fraction` is held in the worker thread, not in the snapshot, so
-    /// that display state survives every snapshot replacement: a reset is
-    /// impossible rather than merely avoided.
+    /// `REPAINT_INTERVAL`. A state update wakes the thread only to see a
+    /// stop promptly, not to force an extra repaint. `shown_fraction` lives
+    /// in the worker thread, not the snapshot, so a reset is impossible.
     fn start(snapshot: Snapshot) -> Self {
         let shared = Arc::new((Mutex::new(snapshot), Condvar::new()));
         let worker = Arc::clone(&shared);
@@ -291,10 +264,6 @@ impl Drop for Progress {
     }
 }
 
-/// Minimum number of completed depths required before the bar switches from
-/// the spinner layout to the depth-and-elapsed layout.
-const MIN_FIT_POINTS: usize = 3;
-
 fn prediction_of(completed: &[(usize, Duration)], started: Instant) -> Option<Prediction> {
     if completed.len() < MIN_FIT_POINTS {
         return None;
@@ -305,19 +274,13 @@ fn prediction_of(completed: &[(usize, Duration)], started: Instant) -> Option<Pr
 }
 
 fn indeterminate_bar(phase: usize) -> String {
-    const BAR_WIDTH: usize = 30;
-    const BLOCK_WIDTH: usize = 4;
     let travel = BAR_WIDTH - BLOCK_WIDTH;
     let span = travel * 2;
     let position = if span == 0 {
         0
     } else {
         let step = phase % span;
-        if step <= travel {
-            step
-        } else {
-            span - step
-        }
+        if step <= travel { step } else { span - step }
     };
     (0..BAR_WIDTH)
         .map(|i| {
@@ -363,23 +326,9 @@ fn format_duration(d: Duration) -> String {
     }
 }
 
-/// Floor for the per-depth growth rate used to weight the bar. Expressed as
-/// a factor per depth step: even when the measured growth looks mild, the
-/// final depth is assumed to dominate, because on every position measured it
-/// did. A factor of 8 gives the last depth roughly 88% of the bar.
-const MIN_GROWTH_FACTOR: f64 = 8.0;
-
-/// Ceiling, so one freak ratio cannot make every earlier depth round to zero
-/// width.
-const MAX_GROWTH_FACTOR: f64 = 64.0;
-
-/// The per-depth-step growth factor used to weight the bar, from the two most
-/// recently completed depths.
-///
-/// The growth between depths accelerates as the search deepens, so a global
-/// fit over all completed depths understates the cost of the final depth. The
-/// ratio between the last two completed depths is the most informative single
-/// number for how much heavier the next depth will be.
+/// The per-depth-step growth factor used to weight the bar, from the two
+/// most recently completed depths: growth accelerates as the search
+/// deepens, so a global fit over all depths understates the final one.
 fn recent_growth_factor(completed: &[(usize, Duration)]) -> f64 {
     let n = completed.len();
     if n < 2 {
@@ -400,15 +349,10 @@ fn recent_growth_factor(completed: &[(usize, Duration)]) -> f64 {
     factor.clamp(MIN_GROWTH_FACTOR, MAX_GROWTH_FACTOR)
 }
 
-/// The fraction of total work completed, weighted by the recent growth
-/// factor.
-///
-/// Each depth's slice of the bar is weighted by `factor^step` where `step` is
-/// Progress through a nested sequence of move lists, shallowest first. Each
-/// level subdivides the one above it: the second level's fraction is added to
-/// the first level's done count before dividing by the first level's total.
-/// The value cannot fall as a shallower level advances, because the deeper
-/// contribution is at most 1 and the shallower done count only increases.
+/// Progress through a nested sequence of move lists, shallowest first.
+/// Each level subdivides the one above it, added to the done count before
+/// dividing by the total. The value cannot fall as a shallower level
+/// advances, since the deeper contribution is at most 1.
 fn nested_fraction(levels: &[(u64, u64)]) -> f64 {
     match levels.split_first() {
         None => 0.0,
@@ -422,10 +366,10 @@ fn nested_fraction(levels: &[(u64, u64)]) -> f64 {
     }
 }
 
-/// the depth's position in the ordered list of searched depths. The factor is
-/// derived from the two most recently completed depths because the growth
-/// accelerates and a global fit understates the final depth. The current
-/// depth's slice is subdivided by root-move progress.
+/// The fraction of total work completed, weighted by the recent growth
+/// factor: each depth's slice is `factor^step`, `step` being its position
+/// in the ordered list of searched depths. The current depth's slice is
+/// further subdivided by root-move progress.
 fn weighted_fraction(
     completed: &[(usize, Duration)],
     max_ply: usize,
@@ -454,11 +398,7 @@ fn weighted_fraction(
         }
     }
     let f = (acc / total).clamp(0.0, 1.0);
-    if f.is_finite() {
-        Some(f)
-    } else {
-        None
-    }
+    if f.is_finite() { Some(f) } else { None }
 }
 
 fn format_line(
@@ -598,9 +538,10 @@ mod tests {
     }
 
     /// The display earns no extra confidence from how well the completed
-    /// depths fit a model. Measured on one position, the final depth was 36x
-    /// the previous one and 97% of the whole runtime, so the completed depths
-    /// say nothing about the depth that matters.
+    /// depths fit a model. The final depth costs a large multiple of the
+    /// previous one and dominates the runtime, so the completed depths say
+    /// nothing about the depth that matters. The multiple is deliberately not
+    /// quoted here: it is position-dependent and every search change moves it.
     #[test]
     fn a_clean_fit_still_shows_no_percentage() {
         let mut p = bar(Instant::now());

@@ -1,10 +1,7 @@
-//! Lenient EPD parser for mate-track style files.
-//!
-//! The files hold one record per line: a four-field FEN (board, side to move,
-//! castling, en passant) followed by `;`-separated opcodes. The opcodes of
-//! interest are `bm #N` (mate in N moves for the side to move; negative N
-//! means the side to move is mated) and `PV:` (a principal variation in UCI
-//! notation). Any other opcode (`ep`, `00:00`, `id`, …) is ignored.
+//! Lenient EPD parser for mate-track style files: one record per line, a
+//! four-field FEN plus `;`-separated opcodes. `bm #N` is mate in N moves
+//! (negative means the side to move is mated); `PV:` is a UCI-notation
+//! principal variation. Other opcodes are ignored.
 
 use std::error::Error;
 use std::fmt;
@@ -89,7 +86,7 @@ fn parse_line_at(line: &str, line_no: usize) -> Result<EpdEntry, EpdError> {
                 return Err(err(format!(
                     "expected 4 FEN fields, found {}",
                     fen_parts.len()
-                )))
+                )));
             }
         }
     }
@@ -135,16 +132,11 @@ const CASTLE_ALIASES: [(&str, &str); 4] = [
     ("e8c8", "e8a8"),
 ];
 
-/// Resolve an EPD principal variation into engine `Move`s.
-///
-/// Starting from the board of `fen`, each PV token is matched against the
-/// legal moves of the current position. EPD uses standard two-square castling
-/// (`e1g1`) while `cozy-chess` encodes castling as king-takes-own-rook
-/// (`e1h1`), so a token that matches no legal move is retried against its
-/// aliased form. The accepted move is played and the board advanced.
-///
-/// Returns `None` if the FEN does not parse or a token cannot be resolved to a
-/// legal move at its point in the line.
+/// Resolve an EPD principal variation into engine `Move`s. Each PV token
+/// is matched against the current position's legal moves; EPD's standard
+/// two-square castling (`e1g1`) is retried against cozy-chess's
+/// king-takes-own-rook form (`e1h1`) if it doesn't match directly. `None`
+/// if the FEN does not parse or a token cannot be resolved.
 pub fn resolve_pv(fen: &str, pv: &[String]) -> Option<Vec<Move>> {
     let mut board = Board::from_str(fen).ok()?;
     let mut moves = Vec::with_capacity(pv.len());

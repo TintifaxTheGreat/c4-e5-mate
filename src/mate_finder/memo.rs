@@ -1,38 +1,26 @@
 //! The transposition table shared by the forced-mate search.
 
+use super::constants::{DEFAULT_MEMO_FLOOR_MB, DEFAULT_MEMO_MB, DEFAULT_MEMO_MB_NO_THP};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// What is known about one position's forced-mate distance.
 ///
-/// Two kinds of knowledge are recorded, because they have different scope. An
-/// `exact` distance is a property of the position and stays valid at any
-/// horizon: a shorter mate needs *less* horizon, so it can never be missed by
-/// searching deeper, and extra horizon only adds longer alternatives that
-/// cannot beat the minimum. A failure, by contrast, proves only "no mate within
-/// `failed_depth` plies", so it may be reused for a query at or below that
-/// depth and not above it.
-///
-/// Recording failures as well as exact values is what keeps the search from
-/// re-exploring the same subtrees. Without it a node that fails is re-searched
-/// every time it is reached, and again in every iterative-deepening iteration,
-/// which makes sparse endgames intractable.
+/// Two kinds of knowledge, with different scope. An `exact` distance is a
+/// property of the position valid at any horizon: a shorter mate needs
+/// *less* horizon, so deeper search can't miss it. A failure proves only
+/// "no mate within `failed_depth` plies", reusable only at or below that
+/// depth.
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Entry {
     pub(crate) exact: Option<u16>,
     pub(crate) failed_depth: u16,
 }
 
-/// A `Hasher` that returns the 64-bit key unchanged.
-///
-/// Valid only because the key is a Zobrist hash, which is uniformly
-/// distributed across all 64 bits. `std::collections::HashMap` uses a
-/// SwissTable design in which the high 7 bits of the hash become a control
-/// tag and the low bits index the bucket, so the key must be uniform in both
-/// — true of a Zobrist hash, but not of structured keys such as sequential
-/// integers. A pass-through hasher over such keys would cluster
-/// catastrophically; keep this type private to the crate so it cannot become
-/// a general-purpose utility.
+/// A `Hasher` that returns the 64-bit key unchanged. Valid only because
+/// the key is a Zobrist hash, uniform across all 64 bits — required since
+/// `HashMap`'s SwissTable design uses both the high and low bits.
 #[derive(Default)]
 pub(crate) struct IdentityHasher(u64);
 
@@ -53,13 +41,6 @@ impl Hasher for IdentityHasher {
 }
 
 /// The transposition table used by the search.
-///
-/// An unbounded hash map that once lived here was measured on the dense 13-ply
-/// position: 15% slower (16.50 s vs 14.38 s) and 6.3x the memory (1,675 MB vs
-/// 266 MB) than a 256 MB fixed table, because it rehashes and reallocates
-/// while the fixed table is one cache line per probe. It was dominated on both
-/// axes and was the direct cause of OOM kills on dense positions, so it has
-/// been removed.
 pub(crate) type Memo = FixedTable;
 
 /// One slot packed into a single `u64`:
@@ -72,40 +53,14 @@ pub(crate) type Memo = FixedTable;
 /// bits   [6:0]   7-bit value     (mate distance if kind=1; failure depth if kind=0)
 /// ```
 ///
-/// Eight slots fill one 64-byte cache line, so a probe costs one cache miss.
-///
-/// **Why `exact` and `failed_depth` are merged.** The two fields were mutually
-/// exclusive: an exact distance answers every query at any horizon, so
-/// `failed_depth` is only read when `exact` is absent. Packing them into one
-/// field plus a kind bit saves 6 bits, which makes room for the cost field.
-/// When kind=1, `Slot::entry` synthesises `failed_depth = value - 1`: a mate
-/// at `d` implies no mate within `d - 1`, so this is truthful and free.
-///
-/// **Why 43 bits suffices for the key tag.** The bucket index routes by the
-/// low bits of the hash (`key & mask`), so the tag only has to distinguish
-/// positions within the same bucket. At the 256 MB default the table holds
-/// 2^22 buckets (mask = 2^22 − 1), so the index covers bits 0–21 and the tag
-/// covers bits 21–63. Together they check every bit of the key, and a false
-/// hit is therefore *impossible* at that size (it would require an actual
-/// Zobrist hash collision, 1/2^64). The 2^-43 bound applies only to tables
-/// small enough that bits between the index width and bit 21 go unchecked —
-/// for example, the `--memo-mb 0` minimum table (4 buckets, 2-bit index)
-/// leaves bits 2–20 unchecked, giving 1/2^(2+43) = 1/2^45 per probe. Even
-/// this is well below the hardware error rate.
-///
-/// A false hit is additionally bounded in consequence: it shortcuts one node's
-/// re-search and cannot fabricate a proof that does not exist, because every
-/// claimed mate line is verified by replaying it.
-///
-/// **Eviction priority.** `horizon` records the search depth at insert time.
-/// A full bucket evicts the shallowest slot to keep the deep ones, which are
-/// enormously more expensive to recompute.
-///
-/// **Zero means empty.** `eval_node` never inserts with `remaining == 0`, so
-/// a live slot always has `horizon >= 1`. The all-zero slot is therefore the
-/// empty sentinel, which lets the table be allocated as lazily-faulted zero
-/// pages. All value fields are clamped to 127 (7 bits) on insert, consistent
-/// with the `--max-ply` cap.
+/// `exact` and `failed_depth` are mutually exclusive, so they share the
+/// value field plus the kind bit: when kind=1, `Slot::entry` synthesises
+/// `failed_depth = value - 1`, truthful since a mate at `d` implies no mate
+/// within `d - 1`. The tag covers the bits the bucket index (`key & mask`)
+/// does not, so together they check the whole key. `horizon == 0` is the
+/// empty sentinel — `eval_node` never inserts at `remaining == 0` — which
+/// lets the table start as lazily-faulted zero pages. A full bucket evicts
+/// its shallowest slot. All value fields clamp to 127 (7 bits).
 #[derive(Clone, Copy, Default)]
 #[repr(transparent)]
 pub(crate) struct Slot(u64);
@@ -155,19 +110,6 @@ const SLOTS_PER_BUCKET: usize = 8;
 const MIN_BUCKETS: usize = 4;
 const BYTES_PER_BUCKET: usize = SLOTS_PER_BUCKET * std::mem::size_of::<AtomicU64>();
 
-/// Machine-independent default table size in megabytes.
-const DEFAULT_MEMO_MB: usize = 256;
-/// Default when transparent huge pages are unavailable.
-///
-/// Without large pages the operating system charges ~1.68 µs per 4 KB page on
-/// first touch, about 0.11 s per 256 MB, which costs short dense searches ~33%.
-/// With large pages that charge collapses by a factor of ~500, so 256 MB becomes
-/// strictly better; without them, 128 MB is the conservative choice.
-const DEFAULT_MEMO_MB_NO_THP: usize = 128;
-/// Minimum table size. Below this recomputation cost rises steeply: measured at
-/// 64 MB a 19-ply endgame ran 93% slower than at 256 MB.
-const DEFAULT_MEMO_FLOOR_MB: usize = 16;
-
 /// Memory the kernel reports as allocatable without swapping, in megabytes.
 ///
 /// Reads `MemAvailable` from `/proc/meminfo`. Returns `None` on any failure,
@@ -184,11 +126,8 @@ fn available_memory_mb() -> Option<usize> {
 }
 
 /// Returns whether transparent huge pages are available on this system.
-///
-/// Reads `/sys/kernel/mm/transparent_hugepage/enabled`. Treats an unreadable
-/// file or the active mode `[never]` as unavailable. The file brackets the
-/// active mode, so the disabled state is the substring `[never]`, not the bare
-/// word `never`, which is always present in the file.
+/// Reads `/sys/kernel/mm/transparent_hugepage/enabled`; the disabled state
+/// is the bracketed substring `[never]`, not the bare word.
 fn thp_available() -> bool {
     let Ok(text) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") else {
         return false;
@@ -196,33 +135,11 @@ fn thp_available() -> bool {
     !text.contains("[never]")
 }
 
-/// The table size used when `--memo-mb` is not given.
-///
-/// The default is 256 MB, chosen because every position we have measured
-/// saturated its table completely — `peak_entries` landed exactly on capacity
-/// in every case. There is therefore no cache residency to protect: the useful
-/// positions live in main memory regardless of table size, and the right choice
-/// is to take enough capacity. 256 MB is the measured sweet spot: 128 MB is 11%
-/// worse on a 33-ply endgame and 64 MB is 93% worse, while 512 MB and 1024 MB
-/// gain nothing over 256 MB.
-///
-/// The default is reduced to 128 MB when transparent huge pages are unavailable.
-/// Without large pages the operating system charges roughly 1.68 µs per 4 KB
-/// page on first touch, about 0.11 s per 256 MB, which costs short dense
-/// searches roughly 33% of their runtime. With large pages that charge collapses
-/// by a factor of about 500 and 256 MB becomes faster than 16 MB on every
-/// measured position, including the dense ones that originally argued for a small
-/// table. See `zeroed_slots` for the `MADV_HUGEPAGE` call that makes this work.
-///
-/// The default is additionally capped at 40% of available memory so a machine
-/// with little free RAM cannot be pushed into swap. The floor is 16 MB:
-/// measurements show tables below that are actively harmful, not merely slow.
-///
-/// This rule is machine-independent — the same 256 MB on any machine with
-/// enough memory — rather than derived from L3 cache size, which is unrelated
-/// to how many chess positions a search needs to remember and varies 32x across
-/// common hardware. The earlier L3-based rule gave 4 MB on an 8 MB laptop and
-/// 128 MB on a large server, neither of which reflects what the search needs.
+/// The table size used when `--memo-mb` is not given: 256 MB, reduced to
+/// [`DEFAULT_MEMO_MB_NO_THP`] without huge pages, capped at 40% of
+/// available memory, with a floor of [`DEFAULT_MEMO_FLOOR_MB`]. Chosen to
+/// be machine-independent rather than derived from cache size, which
+/// varies widely across hardware and predicts nothing about what a search needs.
 pub fn default_memo_mb() -> usize {
     let base = if thp_available() {
         DEFAULT_MEMO_MB
@@ -236,42 +153,16 @@ pub fn default_memo_mb() -> usize {
     chosen.max(DEFAULT_MEMO_FLOOR_MB)
 }
 
-/// Allocates `n` zeroed `AtomicU64` slots without writing to them.
-///
-/// `Vec::resize_with` would touch every slot, so the full budget would be
-/// paid in resident memory and in `memset` time before the search even
-/// starts — a 3-ply mate measured 1,052 MB and 0.47 s against a 1 GB budget.
-/// `alloc_zeroed` instead hands back fresh anonymous pages, which Linux backs
-/// with the shared zero page until written, so resident memory tracks the
-/// slots actually touched rather than the budget reserved. A generous default
-/// becomes an address-space reservation rather than a cost.
-///
-/// On Linux the block is additionally advised with `MADV_HUGEPAGE` so the
-/// kernel backs it with 2 MB transparent huge pages instead of 4 KB pages.
-/// The first touch of a 4 KB page costs a page handout of about 1.68
-/// microseconds: measured at HEAD, a 256 MB table caused 131,230 handouts and
-/// a 1024 MB table 514,607, which slowed the 11-ply dense benchmark by 37%
-/// (0.43 s to 0.59 s) purely in setup cost with the node count unchanged.
-/// Large pages cut the handout count by a factor of 512. The advice is
-/// ignored when the system has transparent huge pages disabled, so the call
-/// is made with the return value discarded: it must be harmless when refused.
-/// The allocation keeps the layout `Vec` frees with, so only the middle of
-/// the block, rounded to 2 MB boundaries, is advised.
-///
-/// On platforms without that behaviour this is merely no worse than an
-/// explicit zeroing loop; correctness does not depend on it.
+/// Allocates `n` zeroed `AtomicU64` slots without writing to them, unlike
+/// `Vec::resize_with`, so resident memory tracks slots actually touched
+/// rather than the full budget. On Linux the block is also advised with
+/// `MADV_HUGEPAGE` so large pages back it instead of 4 KB pages.
 ///
 /// # Safety
 ///
-/// `AtomicU64` has the same size, alignment, and in-memory representation as
-/// `u64` (guaranteed by the standard library), so the all-zero bit pattern is
-/// a valid `AtomicU64` with value 0 — matching the empty-slot sentinel
-/// `horizon == 0`. `alloc_zeroed` returns a block of `layout.size()` zeroed
-/// bytes aligned to `align_of::<AtomicU64>()`, which is exactly what
-/// `Vec<AtomicU64>` requires of its buffer, and `layout` was built by
-/// `Layout::array::<AtomicU64>(n)` so it matches the layout `Vec` itself would
-/// use for `n` elements. Length and capacity are both `n`, so the `Vec` owns
-/// the entire block and will free it with the same layout.
+/// `AtomicU64` has the same size, alignment and all-zero validity as
+/// `u64`, and the allocation's layout matches exactly what `Vec` would use
+/// for `n` elements, so the `Vec` can safely own and later free this block.
 fn zeroed_slots(n: usize) -> Vec<AtomicU64> {
     let layout = std::alloc::Layout::array::<AtomicU64>(n).expect("slot array layout");
     unsafe {
@@ -294,23 +185,11 @@ fn zeroed_slots(n: usize) -> Vec<AtomicU64> {
     }
 }
 
-/// A fixed-size transposition table with 8-way bucketed slots.
-///
-/// The table is allocated once as a power-of-two number of buckets and never
-/// grows. Each bucket holds eight 8-byte slots, exactly one 64-byte cache
-/// line, so a probe costs one cache miss including collisions. Buckets are
-/// indexed by masking, never modulo: integer division costs 20-40 cycles
-/// against one for `&`, and this path runs ~50 million times per search.
-///
-/// Slots are stored as `AtomicU64` so the table can be shared across threads
-/// (P0 and later). `Relaxed` ordering is correct: entries are facts — a proven
-/// mate distance, or a proven "no mate within N plies" — so no reader depends
-/// on an ordering relationship between writes. Each slot is a single `u64`, so
-/// reads and writes are atomic by construction; there is no tearing.
-///
-/// Key 0 is a legitimate Zobrist value, so an empty slot is identified by the
-/// sentinel `horizon == 0` rather than by a key sentinel.
-///
+/// A fixed-size transposition table with 8-way bucketed slots, allocated
+/// once as a power-of-two bucket count and never grown. Slots are
+/// `AtomicU64` so the table can be shared across threads; `Relaxed`
+/// ordering suffices since every entry is an immutable fact. An empty
+/// slot is `horizon == 0`, since key 0 is itself a legitimate Zobrist value.
 pub(crate) struct FixedTable {
     slots: Vec<AtomicU64>,
     mask: usize,
@@ -318,15 +197,10 @@ pub(crate) struct FixedTable {
 }
 
 impl FixedTable {
-    /// Allocates a table of `2^k` buckets, where `2^k * BYTES_PER_BUCKET` is
-    /// the largest power of two not exceeding `mb * 1_048_576`, with a minimum
-    /// of 4 buckets (16 slots). `mb = 0` therefore yields that minimum table;
-    /// this is deliberate — it is the eviction stress-test configuration used
-    /// by the cross-check sweep, where a table far smaller than the search
-    /// forces a victim choice on almost every insert. Correctness is
-    /// independent of table size, so an absurdly small table is a valid
-    /// configuration and only costs time. Allocated exactly once; the table
-    /// never grows.
+    /// Allocates a table of `2^k` buckets, the largest power of two not
+    /// exceeding `mb` MB, with a minimum of 4 buckets. `mb = 0` yields that
+    /// minimum — the eviction stress-test configuration the cross-check
+    /// sweep uses, since correctness never depends on table size.
     pub(crate) fn with_megabytes(mb: usize) -> Self {
         let cap = mb.saturating_mul(1_048_576);
         let max_buckets = cap / BYTES_PER_BUCKET;
@@ -499,9 +373,10 @@ mod tests {
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
             .map(|i| base + i as u64 * stride)
             .collect();
-        assert!(keys
-            .iter()
-            .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask));
+        assert!(
+            keys.iter()
+                .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask)
+        );
         for k in &keys {
             t.insert(*k, Entry::default(), 1);
         }
@@ -527,9 +402,10 @@ mod tests {
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
             .map(|i| base + i as u64 * stride)
             .collect();
-        assert!(keys
-            .iter()
-            .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask));
+        assert!(
+            keys.iter()
+                .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask)
+        );
         for k in &keys {
             t.insert(*k, Entry::default(), 9);
         }
@@ -568,9 +444,10 @@ mod tests {
         let keys: Vec<u64> = (0..SLOTS_PER_BUCKET)
             .map(|i| base + i as u64 * stride)
             .collect();
-        assert!(keys
-            .iter()
-            .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask));
+        assert!(
+            keys.iter()
+                .all(|k| (*k as usize) & t.mask == (base as usize) & t.mask)
+        );
 
         let distant_mate = Entry {
             exact: Some(9),
@@ -698,12 +575,8 @@ mod tests {
     }
 
     /// Proves the `MADV_HUGEPAGE` advice in `zeroed_slots` actually took
-    /// effect, not merely that it was issued. A silent no-op here would
-    /// otherwise be indistinguishable from a working one: allocate at least
-    /// 64 MB, fault the pages in by writing to them, and assert that
-    /// `/proc/self/smaps_rollup` reports `AnonHugePages` above zero. Skips
-    /// when transparent huge pages are disabled, since the advice is then
-    /// guaranteed to be refused and the test would prove nothing.
+    /// effect: allocate, touch the pages, and assert `AnonHugePages` rises
+    /// in `/proc/self/smaps_rollup`. Skips when huge pages are disabled.
     #[test]
     fn huge_page_advice_takes_effect() {
         #[cfg(not(target_os = "linux"))]

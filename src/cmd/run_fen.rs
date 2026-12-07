@@ -137,12 +137,9 @@ fn print_root_profile(position: &Position) {
     }
 }
 
-/// Reports the forced-mate distance once, then every root move that achieves
-/// it, one per line in standard algebraic notation.
-///
-/// The distance is a property of the position rather than of any one move:
-/// every move listed mates in the same minimum number of moves, so repeating
-/// it per move would be noise.
+/// Reports the forced-mate distance once, then every root move that
+/// achieves it (one per line, SAN): the distance is a property of the
+/// position, not of any one move, so repeating it per move would be noise.
 fn run_best_mode(opts: &FenOptions) {
     let destination = destination_of(&opts.out);
     let time_start = time::Instant::now();

@@ -1,43 +1,18 @@
+use super::constants::{
+    HASH_MAX_MB, HASH_MIN_MB, MULTIPV_MAX, THREADS_MAX, UCI_DEFAULT_MOVETIME_MS,
+    UCI_TIME_BOUNDED_PLY,
+};
 use c4_e5_mate::mate_finder::constants::{DEFAULT_MAX_PLY, MAX_TABLE_PLY};
 use c4_e5_mate::mate_finder::fen::normalise;
 use c4_e5_mate::mate_finder::position::{Position, ProgressEvent};
-use cozy_chess::{util, Board, Move};
-use log::{error, info};
+use cozy_chess::{Board, Move, util};
 use std::{
     io::stdin,
     str::{FromStr, SplitWhitespace},
-    sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-
-/// Stands in for "no depth limit" when a search is bounded by time instead.
-/// Equal to `MAX_TABLE_PLY` (127), which is odd (required by `Position::new`),
-/// unreachable in practice (a mate in 64 is far beyond any game position), and
-/// is the maximum ply the transposition table can store (7-bit horizon field).
-const UCI_TIME_BOUNDED_PLY: usize = MAX_TABLE_PLY;
-
-/// A bare `go` should strictly search until `stop`, which cannot be honoured
-/// while the loop is synchronous, so a default budget is applied instead —
-/// hanging a GUI being the worse failure.
-const UCI_DEFAULT_MOVETIME_MS: u64 = 10_000;
-
-/// Minimum transposition table size in megabytes accepted from a GUI.
-const HASH_MIN_MB: usize = 1;
-
-/// Maximum transposition table size in megabytes accepted from a GUI.
-const HASH_MAX_MB: usize = 1024;
-
-/// Maximum number of principal variations accepted from a GUI.
-const MULTIPV_MAX: usize = 218;
-
-/// Maximum thread count declared to a GUI.
-///
-/// A machine-dependent maximum makes a GUI config file non-portable, and a GUI
-/// may send a stored value before reading the declared range. A fixed 1024 is
-/// the conventional declaration; oversubscription is the caller's choice, so no
-/// extra clamp against the core count is applied.
-const THREADS_MAX: usize = 1024;
 
 /// The limits parsed from a `go` command.
 struct GoLimits {
@@ -47,14 +22,11 @@ struct GoLimits {
     infinite: bool,
 }
 
-/// Parses the arguments of a `go` command.
-///
-/// `mate N` sets the horizon to `2N - 1`; `mate 0` and values whose doubled form
-/// is unrepresentable are rejected. `depth N` rounds an even `N` down to the
-/// nearest odd value, minimum 1, and emits an `info string` about the rounding;
-/// odd values pass through untouched. `movetime` and `infinite` are recognised.
-/// `wtime`, `btime`, `winc`, `binc`, `movestogo`, `nodes`, `searchmoves` and
-/// `ponder` are consumed and ignored.
+/// Parses the arguments of a `go` command. `mate N` sets the horizon to
+/// `2N - 1`, rejecting `mate 0` and unrepresentable values. `depth N`
+/// rounds an even `N` down to the nearest odd value (minimum 1), reporting
+/// the rounding. `movetime` and `infinite` are recognised; the rest are
+/// consumed and ignored.
 fn parse_go(mut args: SplitWhitespace) -> GoLimits {
     let mut mate_ply: Option<usize> = None;
     let mut depth_ply: Option<usize> = None;
@@ -71,7 +43,7 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
                 {
                     mate_ply = Some(ply);
                 } else {
-                    error!("Invalid mate value");
+                    write_uci_line("info string invalid mate value");
                 }
             }
             "depth" => {
@@ -89,13 +61,13 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
                     }
                     depth_ply = Some(odd);
                 } else {
-                    error!("Invalid depth value");
+                    write_uci_line("info string invalid depth value");
                 }
             }
             "movetime" => {
                 movetime_ms = args.next().and_then(|s| s.parse::<u64>().ok());
                 if movetime_ms.is_none() {
-                    error!("Invalid movetime value");
+                    write_uci_line("info string invalid movetime value");
                 }
             }
             "infinite" => {
@@ -117,13 +89,10 @@ fn parse_go(mut args: SplitWhitespace) -> GoLimits {
     }
 }
 
-/// Parses the arguments of a `setoption` command.
-///
-/// Returns `(name, value)`. The name is every token after the literal `name` up
-/// to the first literal `value`, joined with single spaces, so multi-word names
-/// such as `Clear Hash` survive. The value is every token after `value`, joined
-/// with single spaces; no `value` token, or nothing after it, yields `None`.
-/// Returns `None` if `name` is absent or has no tokens after it.
+/// Parses the arguments of a `setoption` command into `(name, value)`.
+/// The name is every token up to the literal `value`, joined with single
+/// spaces, so multi-word names like `Clear Hash` survive; no `value`
+/// token yields `None` for the value. `None` overall if `name` is absent.
 fn parse_setoption(mut args: SplitWhitespace) -> Option<(String, Option<String>)> {
     if args.next()? != "name" {
         return None;
@@ -207,15 +176,11 @@ impl Uci {
                 }
                 Ok(_) => {}
             }
-            let mut input_bak = input.clone();
-            input_bak.pop();
-            let input_bak_str = input_bak.as_str();
             let mut words = input.split_whitespace();
 
             match words.next() {
                 Some(command) => {
                     let args = words;
-                    info!("| {input_bak_str}");
                     match command {
                         "uci" => {
                             self.send_id();
@@ -260,7 +225,7 @@ impl Uci {
                         }
                     }
                     if fields.is_empty() {
-                        error!("No FEN found");
+                        self.send_string("info string no FEN found");
                         return;
                     }
                     let fen = fields.join(" ");
@@ -291,15 +256,12 @@ impl Uci {
     /// position is left as it was before the illegal move, not advanced past it.
     fn play_moves(&mut self, args: &mut SplitWhitespace) {
         for move_str in args.by_ref() {
-            match util::parse_uci_move(&self.board, move_str) {
-                Ok(m) => {
-                    info!("Move: {move_str}");
-                    self.board.play_unchecked(m);
-                }
-                Err(_) => {
-                    error!("Illegal move: {move_str}");
-                    return;
-                }
+            let played = util::parse_uci_move(&self.board, move_str)
+                .ok()
+                .and_then(|m| self.board.try_play(m).ok());
+            if played.is_none() {
+                self.send_string(&format!("info string illegal move: {move_str}"));
+                return;
             }
         }
     }
@@ -431,19 +393,26 @@ impl Uci {
                         let first_uci = format!("{}", util::display_uci_move(&board, first_pv[0]));
                         write_uci_line(&format!("bestmove {first_uci}"));
                     } else {
+                        write_unresolved_or(&position, || {
+                            write_uci_line(&format!(
+                                "info string search truncated after {elapsed_ms} ms; no proof either way"
+                            ));
+                        });
                         write_uci_line("bestmove 0000");
                     }
                 }
                 None => {
-                    if position.was_truncated() {
-                        write_uci_line(&format!(
-                            "info string search truncated after {elapsed_ms} ms; no proof either way"
-                        ));
-                    } else {
-                        write_uci_line(&format!(
-                            "info string no forced mate within {max_ply} plies"
-                        ));
-                    }
+                    write_unresolved_or(&position, || {
+                        if position.was_truncated() {
+                            write_uci_line(&format!(
+                                "info string search truncated after {elapsed_ms} ms; no proof either way"
+                            ));
+                        } else {
+                            write_uci_line(&format!(
+                                "info string no forced mate within {max_ply} plies"
+                            ));
+                        }
+                    });
                     write_uci_line("bestmove 0000");
                 }
             }
@@ -466,10 +435,11 @@ impl Uci {
         self.send_string("id author Eugen Lindorfer");
     }
 
-    /// Declares the options a GUI may set.
-    ///
-    /// Hash is capped at 1024 MB: 1 MB handles extreme edge cases; 1024 MB
-    /// was measured and gains nothing over the default on any tested position.
+    /// Declares the options a GUI may set. `Hash`'s ceiling is generous: a
+    /// large table can be the difference between a proof and no answer,
+    /// since too small a table is unbounded in cost while too large
+    /// merely wastes memory. The floor is 1 MB; correctness never depends
+    /// on table size.
     fn send_options(&self) {
         self.send_string(&format!(
             "option name Hash type spin default {} min {HASH_MIN_MB} max {HASH_MAX_MB}",
@@ -550,10 +520,25 @@ impl Uci {
         }
     }
 
-    /// Outputs and logs a string.
+    /// Writes a line to the GUI.
     fn send_string(&self, s: &str) {
         write_uci_line(s);
-        info!("|   {s}");
+    }
+}
+
+/// Writes an `info string` naming the mate distance a search proved but
+/// could not recover a line for, or runs `fallback` when nothing was
+/// proven. Without this, a reconstruction that ran out of budget would
+/// look identical to "no forced mate exists" to a GUI.
+fn write_unresolved_or(position: &Position, fallback: impl FnOnce()) {
+    match position.unresolved_proof() {
+        Some(distance) => {
+            let mate_n = distance.div_ceil(2);
+            write_uci_line(&format!(
+                "info string proof found (mate in {mate_n}) but the line could not be reconstructed in time"
+            ));
+        }
+        None => fallback(),
     }
 }
 

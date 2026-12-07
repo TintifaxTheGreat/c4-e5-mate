@@ -1,17 +1,15 @@
 use cozy_chess::{
-    get_bishop_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, BitBoard, Board, Piece,
-    Rank, Square,
+    BitBoard, Board, Piece, Rank, Square, get_bishop_moves, get_knight_moves, get_pawn_attacks,
+    get_rook_moves,
 };
 #[cfg(debug_assertions)]
 use cozy_chess::{GameStatus, Move};
 
-/// The two masks whose union contains every check-giving move for the side to
-/// move.
-///
-/// A move is retained when its destination lies in `dests` or its source lies
-/// in `sources`. The masks are deliberately a superset: omitting a checking
-/// move loses a mate, while including a quiet move costs one wasted `status()`
-/// test.
+/// The two masks whose union contains every check-giving move for the
+/// side to move. A move is retained when its destination lies in `dests`
+/// or its source lies in `sources`. The masks are deliberately a
+/// superset: omitting a checking move loses a mate; including a quiet
+/// move costs one wasted `status()` test.
 pub(crate) struct CheckMasks {
     pub(crate) dests: BitBoard,
     pub(crate) sources: BitBoard,
@@ -19,22 +17,16 @@ pub(crate) struct CheckMasks {
 
 /// Computes a superset of the check-giving moves for the side to move.
 ///
-/// `dests` holds every square from which the enemy king could be attacked:
-/// knight moves, bishop and rook rays (which also cover a queen), and the
-/// squares from which a pawn of the moving colour attacks the king. `sources`
-/// holds moves taken wholesale: own pieces visible from the king along a ray,
-/// own pawns on their seventh rank, the own king (for castling, where the rook
-/// delivers the check), and own pawns that can capture en passant.
+/// `dests` holds squares from which the enemy king could be attacked:
+/// knight moves, slider rays, and pawn-attack squares. `sources` holds
+/// moves taken wholesale: own pieces visible from the king along a ray,
+/// seventh-rank pawns, the king (castling), and en-passant captures.
 ///
-/// The two rules together are a superset even though `dests` uses the current
-/// occupancy. If a slider moves to a square and checks along a ray that is
-/// clear only after the move, the only piece whose departure the move can
-/// account for is the mover itself. The mover therefore stood on that ray
-/// between its destination and the king, so its source square was visible from
-/// the king and is in `sources`. Such a move is taken wholesale even though
-/// `dests` misses it, so no checking move escapes both rules. Using the empty
-/// board would also be sound but would mark about 35 of 64 squares and erase
-/// most of the saving.
+/// The two rules together are a superset even though `dests` uses current
+/// occupancy: a slider move that checks along a ray clear only after
+/// moving must itself have stood on that ray, so its source is in
+/// `sources` and the move is taken wholesale anyway. No checking move
+/// escapes both rules.
 pub(crate) fn check_masks(board: &Board) -> CheckMasks {
     let side = board.side_to_move();
     let king = board.king(!side);
@@ -56,13 +48,10 @@ pub(crate) fn check_masks(board: &Board) -> CheckMasks {
 }
 
 /// Checks that masked generation finds the same mating moves as full
-/// generation at a final mating ply.
-///
-/// The superset argument is the whole justification for skipping moves, and
-/// arguments have been wrong in this project before. Running this at every
-/// `remaining == 1` node with check-only generation enabled turns the proof
-/// into a property checked across a wide sweep. The release path compiles this
-/// out, so it costs nothing there.
+/// generation at a final mating ply. The superset argument is the whole
+/// justification for skipping moves, so this turns it into a property
+/// checked across a wide sweep; compiled out in release, so it costs
+/// nothing there.
 #[cfg(debug_assertions)]
 pub(crate) fn validate_check_gen(board: &Board) {
     fn delivers_mate(board: &Board, mv: Move) -> bool {
@@ -119,13 +108,10 @@ pub(crate) fn validate_check_gen(board: &Board) {
 mod tests {
     use super::*;
 
-    /// FENs paired with a checking move that exercises the intended
-    /// phenomenon: direct checks by knight, bishop, rook, queen and pawn, a
-    /// discovered check by a rook and by a bishop, a knight and a queen
-    /// promotion, castling where the rook checks, an en-passant capture that
-    /// discovers a rank check, and a king move that discovers a check. The last
-    /// two repeat the promotion and en-passant cases with Black to move, so the
-    /// colour-relative ranks are exercised in both directions.
+    /// FENs paired with a checking move exercising each phenomenon: direct
+    /// checks by each piece type, discovered checks (rook, bishop, king),
+    /// a knight/queen promotion, castling where the rook checks, and an
+    /// en-passant discovery — the last two repeated for Black to move.
     const CHECKING_CASES: [(&str, &str); 14] = [
         ("4k3/8/8/8/4N3/8/8/K7 w - - 0 1", "e4d6"),
         ("4k3/8/8/8/6B1/8/8/K7 w - - 0 1", "g4h5"),

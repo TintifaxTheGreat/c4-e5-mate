@@ -1,22 +1,6 @@
-//! Asserts node counts for a small set of canonical positions.
-//!
-//! Node counts are deterministic, so a regression can fail a test instead of
-//! needing to be noticed. Wall times drift ±10% within an hour on this
-//! machine, so they are only reported, never asserted — asserting them would
-//! make the suite flaky and it would end up ignored.
-//!
-//! Budget rule: a case belongs in `FAST` only if it costs under roughly 1.5 s
-//! in the dev profile, because that is what `cargo test` pays. Everything else
-//! goes behind `#[ignore]` and is run in release. The dev profile
-//! (`opt-level = 1`) is about 3.5x slower than release, so size cases against
-//! dev, not release.
-//!
-//! These baselines are measured via `mate_distance()`, the pure search. The
-//! CLI's default `best` format additionally re-evaluates every root move to
-//! collect all optimal moves, which costs extra nodes when a mate is found —
-//! 183,764 at dense-13. So README and plan figures taken from the CLI are
-//! legitimately higher than these, and the two must not be compared.
-//! Positions with no mate agree on both paths.
+//! Asserts node counts for a small set of canonical positions, since
+//! counts are deterministic and wall times drift. Fast cases run under
+//! `cargo test`; slow ones are `#[ignore]`d and run in release.
 
 use c4_e5_mate::mate_finder::epd::parse_file;
 use c4_e5_mate::mate_finder::fen::normalise;
@@ -29,13 +13,9 @@ use std::time::Instant;
 /// Follows the same convention as `dense_deep.rs`.
 const MEMO_MB: usize = 256;
 
-/// A benchmark case: position, depth, whether `--forced` applies, the expected
-/// node count, what last changed it, and a wall-clock budget.
-///
-/// The budget exists to convert a hang into a failure, not to detect modest
-/// slowdowns, so it is deliberately generous. It must also accommodate the dev
-/// profile, which is roughly 3.5x slower than release, since `cargo test`
-/// runs in dev.
+/// A benchmark case: position, depth, `--forced` flag, expected node
+/// count, note, and wall-clock budget. The budget converts a hang into a
+/// failure rather than detecting modest slowdowns, so it is generous.
 struct Case {
     name: &'static str,
     fen: &'static str,
@@ -52,8 +32,8 @@ const FAST: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 11,
         forced: false,
-        nodes: 736_110,
-        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
+        nodes: 500_784,
+        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
         budget_secs: 10.0,
     },
     Case {
@@ -61,8 +41,8 @@ const FAST: &[Case] = &[
         fen: "4k3/8/8/8/8/8/8/3RK3 w - - 0 1",
         plies: 15,
         forced: false,
-        nodes: 834_930,
-        note: "pinned at 256 MB, 2026-11-29",
+        nodes: 835_553,
+        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
         budget_secs: 5.0,
     },
 ];
@@ -73,8 +53,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 11,
         forced: false,
-        nodes: 28_879,
-        note: "weighted defender sort + delayed check, 2026-12-04 at 256 MB",
+        nodes: 28_730,
+        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -82,8 +62,8 @@ const SLOW: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 13,
         forced: false,
-        nodes: 11_478_606,
-        note: "weighted defender sort + delayed check incl. pawns, 2026-12-04 at 256 MB",
+        nodes: 4_892_379,
+        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
         budget_secs: 180.0,
     },
     Case {
@@ -91,8 +71,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 31,
         forced: true,
-        nodes: 137_279_865,
-        note: "weighted defender sort + delayed check outside forced mode, 2026-12-04 at 256 MB",
+        nodes: 35_753_623,
+        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
         budget_secs: 600.0,
     },
 ];
@@ -136,11 +116,7 @@ fn assert_nodes(case: &Case, nodes: u64, elapsed: std::time::Duration, truncated
         let delta = 100.0 * (nodes as f64 - case.nodes as f64) / case.nodes as f64;
         panic!(
             "{}: node count {} != baseline {} ({:+.2}%)\n  note: {}\n  A change here is expected if the search changed.\n  Fix: update the baseline AND the note in the same commit.",
-            case.name,
-            nodes,
-            case.nodes,
-            delta,
-            case.note,
+            case.name, nodes, case.nodes, delta, case.note,
         );
     }
 }
@@ -193,18 +169,21 @@ fn benchmark_slow() {
     }
 }
 
-/// Gates the 111-entry `#1`-`#4` slice of `matetrackpv.epd` on its node total.
-///
-/// The node total is deterministic, so it is asserted; wall time is only
-/// reported, since machine drift scales every position together. Skips when
-/// the corpus is absent, since it lives outside the repository.
+/// Gates the 111-entry `#1`-`#4` slice of an external mate corpus on its
+/// node total, which is asserted since it's deterministic; wall time is
+/// only reported. The corpus is never vendored, so this skips cleanly
+/// when `C4E5_CORPUS_EPD` is unset or the file is missing.
 #[test]
 #[ignore]
 fn corpus_111() {
-    const CORPUS: &str = "/home/eugen/work/python/matetrack/matetrackpv.epd";
-    let path = std::path::Path::new(CORPUS);
+    let Some(corpus) = std::env::var_os("C4E5_CORPUS_EPD") else {
+        println!("SKIP: C4E5_CORPUS_EPD is unset; set it to an EPD file of `FEN bm #N;` lines");
+        return;
+    };
+    let corpus = std::path::PathBuf::from(corpus);
+    let path = corpus.as_path();
     if !path.exists() {
-        println!("SKIP: corpus not found at {CORPUS}");
+        println!("SKIP: corpus not found at {}", path.display());
         return;
     }
     let entries = parse_file(path).expect("parse corpus");
@@ -234,8 +213,9 @@ fn corpus_111() {
     assert_eq!(solved, slice.len(), "every #1-#4 entry should be solved");
     assert_eq!(slice.len(), 111, "the #1-#4 slice should hold 111 entries");
     assert_eq!(
-        nodes, 2_527_141,
+        nodes, 1_979_657,
         "corpus node total changed. This is deterministic, so a change means the \
-         search changed. If that was intended, update this figure and say what changed."
+         search changed. If that was intended, update this figure and say what changed. \
+         Last change: attacker-killer move ordering at alpha nodes, 2026-12-05."
     );
 }
