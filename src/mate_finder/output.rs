@@ -14,7 +14,7 @@ use cozy_chess::GameStatus;
 use cozy_chess::util::display_san_move;
 #[cfg(test)]
 use cozy_chess::util::parse_san_move;
-use cozy_chess::{Board, Move};
+use cozy_chess::{Board, Color, Move};
 use std::io::Write;
 #[cfg(test)]
 use std::str::FromStr;
@@ -36,9 +36,15 @@ pub fn write_lines<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()>
 /// (flat) or `dot` (merges transpositions, the format for deep mates).
 pub fn write_pgn<W: Write>(pos: &Position, out: &mut W) -> std::io::Result<()> {
     let fen = pos.board.to_string();
+    writeln!(out, "[Event \"?\"]")?;
+    writeln!(out, "[Site \"?\"]")?;
+    writeln!(out, "[Date \"????.??.??\"]")?;
+    writeln!(out, "[Round \"?\"]")?;
+    writeln!(out, "[White \"?\"]")?;
+    writeln!(out, "[Black \"?\"]")?;
+    writeln!(out, "[Result \"*\"]")?;
     writeln!(out, "[FEN \"{}\"]", fen)?;
     writeln!(out, "[SetUp \"1\"]")?;
-    writeln!(out, "[Result \"*\"]")?;
     writeln!(out)?;
     let cache = pos.memo_for();
     if let Some(root_distance) = pos.search_distance(&cache) {
@@ -61,7 +67,8 @@ fn write_pgn_tree<W: Write>(
     cache: &Memo,
 ) -> std::io::Result<()> {
     let is_alpha = ply % 2 == 0;
-    let move_num = ply / 2 + 1;
+    let move_num = board.fullmove_number();
+    let white_to_move = board.side_to_move() == Color::White;
 
     let mut children: Vec<(String, Board, Move)> = Vec::new();
     board.generate_moves(|moves| {
@@ -96,7 +103,7 @@ fn write_pgn_tree<W: Write>(
     }
 
     let label = |san: &String| -> String {
-        if is_alpha {
+        if white_to_move {
             format!("{}. {}", move_num, san)
         } else {
             format!("{}... {}", move_num, san)

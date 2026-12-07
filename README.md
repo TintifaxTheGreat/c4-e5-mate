@@ -3,7 +3,7 @@
 A chess mate finder with a UCI interface, built on [`cozy-chess`](https://crates.io/crates/cozy-chess).
 Given a position as a FEN string and a maximum depth in plies, it finds every
 forced-mate line available to the side to move within that horizon, or proves
-that no mate exists within it.
+that no mate exists within it. Optionally outputs Graphviz dot-format or PGN.
 
 ## Install
 
@@ -17,9 +17,9 @@ RUSTFLAGS="-C target-cpu=native" cargo install --path .
 
 Rotlewi–Rubinstein, Łódź 1907, after 22...Rxc3 23.gxh4, black to move.
 
-<img src="https://raw.githubusercontent.com/TintifaxTheGreat/c4-e5-mate/master/docs/rubinstein-1907.png"
+<img src="https://raw.githubusercontent.com/TintifaxTheGreat/c4-e5-mate/refs/heads/master/docs/rubinstein-1907.png"
      alt="Rotlewi–Rubinstein, Łódź 1907, after 23.gxh4; Black to move and mate in 8 with Rd2"
-     width="420">
+     width="360">
 
 ```console
 $ c4-e5-mate --fen "3r2k1/1b3ppp/pb2p3/1p2P3/1P2BPnP/P1r5/1B2Q2P/R4R1K b - - 0 23" \
@@ -30,9 +30,9 @@ Rd2
 
 Sam Loyd, Scientific American 1877
 
-<img src="https://raw.githubusercontent.com/TintifaxTheGreat/c4-e5-mate/master/docs/loyd-1877.png"
+<img src="https://raw.githubusercontent.com/TintifaxTheGreat/c4-e5-mate/refs/heads/master/docs/loyd-1877.png"
      alt="Sam Loyd, Scientific American 1877"
-     width="420">
+     width="360">
 
 ```console
 c4-e5-mate --fen "8/8/8/3NBp2/4k3/4N3/4Q3/3Knr2 w - - 0 1" --max-ply 7 --format pgn
