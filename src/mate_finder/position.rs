@@ -39,7 +39,10 @@ pub enum ProgressEvent {
 /// through `&self`; this read-only view is what callers see.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchStats {
-    /// Nodes entered, including the root.
+    /// `eval_node` entries, including terminal positions and horizon leaves.
+    ///
+    /// Counts every call, so the root and every child that returns early are
+    /// included. This is not `probes`, which counts only memo lookups.
     pub nodes: u64,
     /// Memo lookups attempted.
     pub probes: u64,
@@ -758,21 +761,6 @@ impl Position {
         cache: &Memo,
         ply: usize,
     ) -> Option<usize> {
-        let tracked = ply < PROGRESS_PLIES;
-        if !self.running.load(Ordering::Relaxed) {
-            self.aborted.set(true);
-            return None;
-        }
-        match board.status() {
-            GameStatus::Won => return if is_alpha { None } else { Some(0) },
-            GameStatus::Drawn => return None,
-            GameStatus::Ongoing => {}
-        }
-
-        if remaining == 0 {
-            return None;
-        }
-
         let nodes = self.nodes.get() + 1;
         self.nodes.set(nodes);
         if nodes & (NODE_PUBLISH_INTERVAL - 1) == 0 {
@@ -789,6 +777,21 @@ impl Position {
                 }
             }
         }
+        let tracked = ply < PROGRESS_PLIES;
+        if !self.running.load(Ordering::Relaxed) {
+            self.aborted.set(true);
+            return None;
+        }
+        match board.status() {
+            GameStatus::Won => return if is_alpha { None } else { Some(0) },
+            GameStatus::Drawn => return None,
+            GameStatus::Ongoing => {}
+        }
+
+        if remaining == 0 {
+            return None;
+        }
+
         let key = board.hash();
         self.probes.set(self.probes.get() + 1);
         if let Some(entry) = cache.get(key) {
