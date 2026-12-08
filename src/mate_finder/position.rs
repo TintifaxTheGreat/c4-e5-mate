@@ -21,6 +21,10 @@ const KILLER_SENTINEL: Move = Move {
     promotion: None,
 };
 
+/// One defender node's scored move list, sized for the worst case so the
+/// buffer never reallocates. The score is only an ordering heuristic.
+type ScoredMoveBuffer = [(i32, Move); MAX_LEGAL_MOVES];
+
 /// Progress reported by the iterative-deepening driver.
 pub enum ProgressEvent {
     /// Emitted before the search at `depth` begins.
@@ -93,6 +97,15 @@ fn new_move_bufs() -> Box<[std::cell::RefCell<[Move; MAX_LEGAL_MOVES]>]> {
         .collect()
 }
 
+/// Builds the per-ply scored-move buffers for [`Position::score_bufs`], the
+/// defender-node analogue of [`new_move_bufs`]. Called only at construction,
+/// so the one-time fill is not on any search path.
+fn new_score_bufs() -> Box<[std::cell::RefCell<ScoredMoveBuffer>]> {
+    (0..MAX_KILLER_PLY)
+        .map(|_| std::cell::RefCell::new([(0, KILLER_SENTINEL); MAX_LEGAL_MOVES]))
+        .collect()
+}
+
 /// A chess position together with a search depth.
 ///
 /// `max_ply` is the maximum number of plies to search for a forced mate and is
@@ -133,6 +146,11 @@ pub struct Position {
     /// shared buffer, because a node's buffer stays borrowed across its own
     /// recursive call into the next ply's buffer.
     move_bufs: Box<[std::cell::RefCell<[Move; MAX_LEGAL_MOVES]>]>,
+    /// One fixed-capacity scored-move buffer per ply, the defender-node
+    /// counterpart of [`Position::move_bufs`]. Holds `(score, move)` pairs so
+    /// sorting needs no per-node heap allocation, and stays borrowed across
+    /// the recursive call for the same reason that buffer does.
+    score_bufs: Box<[std::cell::RefCell<ScoredMoveBuffer>]>,
     memo_mb: Option<usize>,
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
@@ -211,6 +229,7 @@ impl Position {
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
             killers: std::cell::RefCell::new(KillerTable::new()),
             move_bufs: new_move_bufs(),
+            score_bufs: new_score_bufs(),
             memo_mb: None,
             forced: false,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -389,6 +408,7 @@ impl Position {
             horizon_inserts: [const { Cell::new(0) }; HORIZON_BUCKETS],
             killers: std::cell::RefCell::new(KillerTable::new()),
             move_bufs: new_move_bufs(),
+            score_bufs: new_score_bufs(),
             memo_mb: self.memo_mb,
             forced: self.forced,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -567,6 +587,120 @@ impl Position {
             Some(min_d + 1)
         };
         (result, best_move)
+    }
+
+    /// Searches a defender node's replies, scoring them into the caller's
+    /// fixed-capacity `scored` buffer so no heap allocation happens per node.
+    /// Returns the mate distance, or `None` if some reply escapes. Only the
+    /// used prefix of `scored` is written and read.
+    fn search_defender_children(
+        &self,
+        board: &Board,
+        remaining: usize,
+        ply: usize,
+        cache: &Memo,
+        tracked: bool,
+        scored: &mut [(i32, Move)],
+    ) -> Option<usize> {
+        let mut max_d = 0;
+        let mut all_win = true;
+        let att = !board.side_to_move();
+        let att_king = board.king(att);
+        let att_bb = board.colors(att);
+        let (att_total, att_counts) = att_move_counts(board, att);
+        let occ = board.occupied();
+        let check_from_bishop = get_bishop_moves(att_king, occ);
+        let check_from_rook = get_rook_moves(att_king, occ);
+        let check_sources = CheckSources {
+            knight: get_knight_moves(att_king),
+            bishop: check_from_bishop,
+            rook: check_from_rook,
+            queen: check_from_bishop | check_from_rook,
+            pawn: get_pawn_attacks(att_king, att),
+        };
+
+        let mut move_count = 0usize;
+        board.generate_moves(|mv_list| {
+            for mv in mv_list {
+                let is_cap = att_bb.has(mv.to);
+                let score = if let Some(ck_piece) = gives_direct_check(mv, board, att_king, att) {
+                    let att_after = if is_cap {
+                        att_bb ^ mv.to.bitboard()
+                    } else {
+                        att_bb
+                    };
+                    let att_king_escapes =
+                        (get_king_moves(att_king) & !att_after).len().max(1) as i32;
+                    let base_check_priority: i32 = match ck_piece {
+                        Piece::Queen => 2,
+                        Piece::Rook => 3,
+                        _ => 4,
+                    };
+                    let check_priority = if is_cap {
+                        let cap_mat: i32 = match board.piece_on(mv.to) {
+                            Some(Piece::Queen) => 9,
+                            Some(Piece::Rook) => 5,
+                            Some(Piece::Bishop) | Some(Piece::Knight) => 3,
+                            Some(Piece::Pawn) => 1,
+                            _ => 0,
+                        };
+                        (base_check_priority - cap_mat / 3).max(1)
+                    } else {
+                        base_check_priority
+                    };
+                    att_king_escapes * check_priority
+                } else {
+                    let att_breadth = (att_total as i32
+                        - if is_cap {
+                            att_counts[mv.to as usize] as i32
+                        } else {
+                            0
+                        })
+                    .max(1);
+                    let breadth_priority = (att_breadth * 7 / 8).max(1);
+                    let score = att_breadth * breadth_priority;
+                    if !self.forced && sets_up_check(mv, board, occ, &check_sources) {
+                        (score / DELAY_DISCOUNT).max(1)
+                    } else {
+                        score
+                    }
+                };
+                scored[move_count] = (score, mv);
+                move_count += 1;
+            }
+            false
+        });
+
+        if tracked {
+            self.publish_progress(ply, 0, move_count as u64);
+        }
+
+        scored[..move_count].sort_unstable_by_key(|&(k, _)| k);
+
+        let mut done = 0u64;
+        for &(_, mv) in &scored[..move_count] {
+            if tracked {
+                done += 1;
+                self.published_done[ply].store(done, Ordering::Relaxed);
+                for deeper in (ply + 1)..PROGRESS_PLIES {
+                    self.published_total[deeper].store(0, Ordering::Relaxed);
+                }
+            }
+            let mut child = board.clone();
+            child.play_unchecked(mv);
+            match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
+                Some(d) => {
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+                None => {
+                    all_win = false;
+                    break;
+                }
+            }
+        }
+        if all_win { Some(max_d + 1) } else { None }
     }
 
     /// Publishes progress at `ply` and invalidates all deeper levels.
@@ -806,106 +940,12 @@ impl Position {
                 }
                 result
             }
+        } else if ply < MAX_KILLER_PLY {
+            let mut buf = self.score_bufs[ply].borrow_mut();
+            self.search_defender_children(board, remaining, ply, cache, tracked, &mut buf[..])
         } else {
-            let mut max_d = 0;
-            let mut all_win = true;
-            let att = !board.side_to_move();
-            let att_king = board.king(att);
-            let att_bb = board.colors(att);
-            let (att_total, att_counts) = att_move_counts(board, att);
-            let occ = board.occupied();
-            let check_from_bishop = get_bishop_moves(att_king, occ);
-            let check_from_rook = get_rook_moves(att_king, occ);
-            let check_sources = CheckSources {
-                knight: get_knight_moves(att_king),
-                bishop: check_from_bishop,
-                rook: check_from_rook,
-                queen: check_from_bishop | check_from_rook,
-                pawn: get_pawn_attacks(att_king, att),
-            };
-
-            let mut scored: Vec<(i32, Move)> = Vec::new();
-            board.generate_moves(|mv_list| {
-                for mv in mv_list {
-                    let is_cap = att_bb.has(mv.to);
-                    let score = if let Some(ck_piece) = gives_direct_check(mv, board, att_king, att)
-                    {
-                        let att_after = if is_cap {
-                            att_bb ^ mv.to.bitboard()
-                        } else {
-                            att_bb
-                        };
-                        let att_king_escapes =
-                            (get_king_moves(att_king) & !att_after).len().max(1) as i32;
-                        let base_check_priority: i32 = match ck_piece {
-                            Piece::Queen => 2,
-                            Piece::Rook => 3,
-                            _ => 4,
-                        };
-                        let check_priority = if is_cap {
-                            let cap_mat: i32 = match board.piece_on(mv.to) {
-                                Some(Piece::Queen) => 9,
-                                Some(Piece::Rook) => 5,
-                                Some(Piece::Bishop) | Some(Piece::Knight) => 3,
-                                Some(Piece::Pawn) => 1,
-                                _ => 0,
-                            };
-                            (base_check_priority - cap_mat / 3).max(1)
-                        } else {
-                            base_check_priority
-                        };
-                        att_king_escapes * check_priority
-                    } else {
-                        let att_breadth = (att_total as i32
-                            - if is_cap {
-                                att_counts[mv.to as usize] as i32
-                            } else {
-                                0
-                            })
-                        .max(1);
-                        let breadth_priority = (att_breadth * 7 / 8).max(1);
-                        let score = att_breadth * breadth_priority;
-                        if !self.forced && sets_up_check(mv, board, occ, &check_sources) {
-                            (score / DELAY_DISCOUNT).max(1)
-                        } else {
-                            score
-                        }
-                    };
-                    scored.push((score, mv));
-                }
-                false
-            });
-
-            if tracked {
-                self.publish_progress(ply, 0, scored.len() as u64);
-            }
-
-            scored.sort_unstable_by_key(|&(k, _)| k);
-
-            let mut done = 0u64;
-            for (_, mv) in &scored {
-                if tracked {
-                    done += 1;
-                    self.published_done[ply].store(done, Ordering::Relaxed);
-                    for deeper in (ply + 1)..PROGRESS_PLIES {
-                        self.published_total[deeper].store(0, Ordering::Relaxed);
-                    }
-                }
-                let mut child = board.clone();
-                child.play_unchecked(*mv);
-                match self.eval_node(&child, true, remaining - 1, cache, ply + 1) {
-                    Some(d) => {
-                        if d > max_d {
-                            max_d = d;
-                        }
-                    }
-                    None => {
-                        all_win = false;
-                        break;
-                    }
-                }
-            }
-            if all_win { Some(max_d + 1) } else { None }
+            let mut local = [(0, KILLER_SENTINEL); MAX_LEGAL_MOVES];
+            self.search_defender_children(board, remaining, ply, cache, tracked, &mut local[..])
         };
 
         let existing = cache.get(key);
