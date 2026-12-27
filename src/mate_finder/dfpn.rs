@@ -1,5 +1,6 @@
 use cozy_chess::{Board, Color, GameStatus, Move};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::dfpn_memo::{DfpnEntry, DfpnTable, INF};
 
@@ -11,13 +12,140 @@ pub struct DfpnResult {
 /// Runs df-pn to determine whether `attacker` has a forced mate from `board`.
 /// `board.side_to_move()` must equal `attacker`.
 pub(crate) fn dfpn_search(board: &Board, attacker: Color, table: &DfpnTable) -> DfpnResult {
+    let running = AtomicBool::new(true);
     let nodes = Cell::new(0u64);
     let mut path: Vec<u64> = Vec::new();
-    mid(board, attacker, INF, INF, table, &mut path, &nodes);
-    let result = table.get(board.hash());
+    let (root_pn, _root_dn) = mid(board, attacker, INF, INF, table, &mut path, &nodes, &running);
     DfpnResult {
-        proved: result.map_or(false, |e| e.pn == 0),
+        proved: root_pn == 0,
         nodes: nodes.get(),
+    }
+}
+
+/// Runs df-pn in parallel across root children. Each root child is searched
+/// on its own OS thread; the first proved child signals the rest to stop.
+pub(crate) fn dfpn_search_parallel(
+    board: &Board,
+    attacker: Color,
+    table: &DfpnTable,
+    threads: usize,
+) -> DfpnResult {
+    if threads <= 1 {
+        return dfpn_search(board, attacker, table);
+    }
+
+    match board.status() {
+        GameStatus::Won => {
+            let entry = if board.side_to_move() != attacker {
+                DfpnEntry { pn: 0, dn: INF }
+            } else {
+                DfpnEntry { pn: INF, dn: 0 }
+            };
+            table.insert(board.hash(), entry);
+            return DfpnResult {
+                proved: entry.pn == 0,
+                nodes: 1,
+            };
+        }
+        GameStatus::Drawn => {
+            table.insert(board.hash(), DfpnEntry { pn: INF, dn: 0 });
+            return DfpnResult {
+                proved: false,
+                nodes: 1,
+            };
+        }
+        GameStatus::Ongoing => {}
+    }
+
+    let root_hash = board.hash();
+
+    let mut moves: Vec<Move> = Vec::new();
+    board.generate_moves(|mv_list| {
+        for mv in mv_list {
+            moves.push(mv);
+        }
+        false
+    });
+
+    if moves.is_empty() {
+        table.insert(root_hash, DfpnEntry { pn: INF, dn: 0 });
+        return DfpnResult {
+            proved: false,
+            nodes: 1,
+        };
+    }
+
+    let running = AtomicBool::new(true);
+    let n = moves.len();
+    // One result slot per child; each thread writes to its own index — no aliasing.
+    let result_slots: Vec<std::sync::Mutex<(u64, u32, u32)>> =
+        (0..n).map(|_| std::sync::Mutex::new((0u64, 1u32, 1u32))).collect();
+
+    // &AtomicBool is Copy+Send; each closure copies the thin pointer — no Arc needed.
+    let running_ref: &AtomicBool = &running;
+
+    // std::thread::scope guarantees every child gets its own OS thread and starts
+    // immediately. Rayon work-stealing assigns tasks to per-thread deques: if the
+    // proved child ends up behind infinite non-mate tasks in the same deque it
+    // never runs, the stop signal is never set, and those tasks loop forever.
+    //
+    // Each thread also gets its own DfpnTable. The shared-TT design has a deeper
+    // race: at every mid() call, children are initialised from TT. Another thread
+    // can write pn=INF for a position on the winning path (from that thread's
+    // path-based cycle detection). The winning thread reads pn=INF, the AND node's
+    // sum overflows to INF, and it exits early as "disproved" — a false negative.
+    // Per-thread tables eliminate all cross-thread TT contamination at the cost of
+    // no inter-thread work sharing, which is acceptable for root-level parallelism.
+    std::thread::scope(|s| {
+        for (i, &mv) in moves.iter().enumerate() {
+            let mut child = board.clone();
+            child.play_unchecked(mv);
+            let slot = &result_slots[i];
+            // 1 MB per thread is ample for the subtrees each thread searches.
+            let thread_table = DfpnTable::with_megabytes(1);
+            s.spawn(move || {
+                if !running_ref.load(Ordering::Relaxed) {
+                    *slot.lock().unwrap() = (0, 1, 1);
+                    return;
+                }
+                let nodes = Cell::new(0u64);
+                let mut path = vec![root_hash];
+                let (pn, dn) = mid(
+                    &child,
+                    attacker,
+                    INF,
+                    INF,
+                    &thread_table,
+                    &mut path,
+                    &nodes,
+                    running_ref,
+                );
+                let task_nodes = nodes.get();
+                if pn == 0 {
+                    running_ref.store(false, Ordering::Relaxed);
+                }
+                *slot.lock().unwrap() = (task_nodes, pn, dn);
+            });
+        }
+    });
+
+    let results: Vec<(u64, u32, u32)> = result_slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap())
+        .collect();
+
+    // Root is an OR node: pn = min(child.pn), dn = saturating_sum(child.dn).
+    let root_pn = results.iter().map(|r| r.1).min().unwrap_or(INF);
+    let root_dn = {
+        let sum: u64 = results.iter().map(|r| r.2 as u64).sum();
+        sum.min(INF as u64) as u32
+    };
+    table.insert(root_hash, DfpnEntry { pn: root_pn, dn: root_dn });
+
+    let total_nodes: u64 = results.iter().map(|r| r.0).sum();
+    DfpnResult {
+        proved: root_pn == 0,
+        nodes: total_nodes,
     }
 }
 
@@ -29,23 +157,27 @@ fn mid(
     table: &DfpnTable,
     path: &mut Vec<u64>,
     nodes: &Cell<u64>,
-) {
+    running: &AtomicBool,
+) -> (u32, u32) {
+    if !running.load(Ordering::Relaxed) {
+        return (1, 1);
+    }
     nodes.set(nodes.get() + 1);
 
     // GameStatus::Won means the side to move was checkmated (they lost).
     match board.status() {
         GameStatus::Won => {
-            let entry = if board.side_to_move() != attacker {
-                DfpnEntry { pn: 0, dn: INF } // defender checkmated — proved
+            let (pn, dn) = if board.side_to_move() != attacker {
+                (0, INF) // defender checkmated — proved
             } else {
-                DfpnEntry { pn: INF, dn: 0 } // attacker checkmated — impossible but guard
+                (INF, 0) // attacker checkmated — impossible but guard
             };
-            table.insert(board.hash(), entry);
-            return;
+            table.insert(board.hash(), DfpnEntry { pn, dn });
+            return (pn, dn);
         }
         GameStatus::Drawn => {
             table.insert(board.hash(), DfpnEntry { pn: INF, dn: 0 });
-            return;
+            return (INF, 0);
         }
         GameStatus::Ongoing => {}
     }
@@ -55,7 +187,7 @@ fn mid(
     // Defender can claim a draw by repeating a position on the current path.
     if path.contains(&hash) {
         table.insert(hash, DfpnEntry { pn: INF, dn: 0 });
-        return;
+        return (INF, 0);
     }
 
     let mut moves: Vec<Move> = Vec::new();
@@ -68,7 +200,7 @@ fn mid(
 
     if moves.is_empty() {
         table.insert(hash, DfpnEntry { pn: INF, dn: 0 });
-        return;
+        return (INF, 0);
     }
 
     let is_or = board.side_to_move() == attacker;
@@ -89,13 +221,18 @@ fn mid(
 
     if node_pn >= pn_threshold || node_dn >= dn_threshold {
         table.insert(hash, DfpnEntry { pn: node_pn, dn: node_dn });
-        return;
+        return (node_pn, node_dn);
     }
 
     path.push(hash);
     let mut last_selected: Option<usize> = None;
 
     loop {
+        if !running.load(Ordering::Relaxed) {
+            path.pop();
+            return table.get(hash).map_or((1, 1), |e| (e.pn, e.dn));
+        }
+
         let (best_idx, second_best_key) = select_child(&children, is_or, last_selected);
 
         let (child_pn_th, child_dn_th) = if is_or {
@@ -116,7 +253,8 @@ fn mid(
 
         let mut child_board = board.clone();
         child_board.play_unchecked(children[best_idx].0);
-        mid(
+        // Use return value directly — avoids TT readback race under concurrent writes.
+        let (child_pn, child_dn) = mid(
             &child_board,
             attacker,
             child_pn_th,
@@ -124,18 +262,10 @@ fn mid(
             table,
             path,
             nodes,
+            running,
         );
-
-        match table.get(child_board.hash()) {
-            Some(e) => {
-                children[best_idx].1 = e.pn;
-                children[best_idx].2 = e.dn;
-            }
-            None => {
-                children[best_idx].1 = 1;
-                children[best_idx].2 = 1;
-            }
-        }
+        children[best_idx].1 = child_pn;
+        children[best_idx].2 = child_dn;
 
         last_selected = Some(best_idx);
 
@@ -144,7 +274,7 @@ fn mid(
         if new_pn >= pn_threshold || new_dn >= dn_threshold {
             path.pop();
             table.insert(hash, DfpnEntry { pn: new_pn, dn: new_dn });
-            return;
+            return (new_pn, new_dn);
         }
     }
 }

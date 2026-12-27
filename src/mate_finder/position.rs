@@ -1041,7 +1041,16 @@ impl Position {
     pub fn has_forced_mate_dfpn(&self) -> DfpnResult {
         let mb = self.memo_mb.unwrap_or(super::dfpn_memo::default_dfpn_mb());
         let table = super::dfpn_memo::DfpnTable::with_megabytes(mb);
-        super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table)
+        if self.threads > 1 {
+            super::dfpn::dfpn_search_parallel(
+                &self.board,
+                self.board.side_to_move(),
+                &table,
+                self.threads,
+            )
+        } else {
+            super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table)
+        }
     }
 
     /// Runs DFPN to prove a mate exists, then uses the proof as an oracle
@@ -1050,8 +1059,16 @@ impl Position {
     pub fn mate_distance_with_dfpn(&self) -> Option<(usize, u64, u64)> {
         let dfpn_mb = self.memo_mb.unwrap_or(super::dfpn_memo::default_dfpn_mb());
         let table = Arc::new(super::dfpn_memo::DfpnTable::with_megabytes(dfpn_mb));
-        let dfpn_result =
-            super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table);
+        let dfpn_result = if self.threads > 1 {
+            super::dfpn::dfpn_search_parallel(
+                &self.board,
+                self.board.side_to_move(),
+                &table,
+                self.threads,
+            )
+        } else {
+            super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table)
+        };
         if !dfpn_result.proved {
             return None;
         }
