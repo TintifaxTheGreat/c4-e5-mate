@@ -27,3 +27,9 @@ pub mod epd;
 
 /// Writers for the three solution output formats.
 pub mod output;
+
+/// The DFPN transposition table for proof/disproof numbers.
+pub(crate) mod dfpn_memo;
+
+/// Depth-first proof-number search (df-pn).
+pub(crate) mod dfpn;

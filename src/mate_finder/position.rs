@@ -2,6 +2,7 @@ use super::checks::check_masks;
 #[cfg(debug_assertions)]
 use super::checks::validate_check_gen;
 use super::constants::*;
+use super::dfpn::DfpnResult;
 use super::memo::{Entry, FixedTable, Memo};
 use cozy_chess::{
     BitBoard, Board, Color, GameStatus, Move, Piece, Rank, Square, get_bishop_moves,
@@ -1003,6 +1004,17 @@ impl Position {
     pub fn mate_distance(&self) -> Option<usize> {
         let cache = self.memo_for();
         self.distance_with(&cache)
+    }
+
+    /// Returns whether DFPN proves a forced mate exists from this position.
+    ///
+    /// This is a standalone proof-search using depth-first proof-number search
+    /// (df-pn). It does not compute the exact distance — use
+    /// [`Position::mate_distance`] for that.
+    pub fn has_forced_mate_dfpn(&self) -> DfpnResult {
+        let mb = self.memo_mb.unwrap_or(super::dfpn_memo::default_dfpn_mb());
+        let table = super::dfpn_memo::DfpnTable::with_megabytes(mb);
+        super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table)
     }
 
     /// Like [`Position::mate_distance`] but searches using `cache` instead of allocating
