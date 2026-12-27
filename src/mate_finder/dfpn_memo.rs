@@ -123,14 +123,14 @@ pub(crate) fn default_dfpn_mb() -> usize {
 /// slot stores a 24-bit key tag plus 20-bit proof and disproof numbers. A
 /// full bucket evicts the entry with the smallest `max(pn, dn)` — the one
 /// closest to resolution and cheapest to re-derive.
-pub(crate) struct DfpnTable {
+pub struct DfpnTable {
     slots: Vec<AtomicU64>,
     mask: usize,
     len: AtomicUsize,
 }
 
 impl DfpnTable {
-    pub(crate) fn with_megabytes(mb: usize) -> Self {
+    pub fn with_megabytes(mb: usize) -> Self {
         let cap = mb.saturating_mul(1_048_576);
         let max_buckets = cap / BYTES_PER_BUCKET;
         let mut buckets = if max_buckets == 0 {

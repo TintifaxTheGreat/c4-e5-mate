@@ -155,6 +155,9 @@ pub struct Position {
     /// sorting needs no per-node heap allocation, and stays borrowed across
     /// the recursive call for the same reason that buffer does.
     score_bufs: Box<[std::cell::RefCell<ScoredMoveBuffer>]>,
+    /// DFPN proof-number table from a prior proof search, used by
+    /// [`ordered_alpha_moves`] to promote the proven move to the front.
+    dfpn_oracle: Option<Arc<super::dfpn_memo::DfpnTable>>,
     memo_mb: Option<usize>,
     /// When true, only checking moves by the mating side are considered, so
     /// the reported distance is the shortest all-checks mate.
@@ -234,6 +237,7 @@ impl Position {
             killers: std::cell::RefCell::new(KillerTable::new()),
             move_bufs: new_move_bufs(),
             score_bufs: new_score_bufs(),
+            dfpn_oracle: None,
             memo_mb: None,
             forced: false,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -245,6 +249,12 @@ impl Position {
             reconstruction_deadline: Cell::new(None),
             unresolved_proof: Cell::new(None),
         }
+    }
+
+    /// Attaches a pre-computed DFPN oracle table for move ordering guidance.
+    pub fn with_dfpn_oracle(mut self, oracle: Arc<super::dfpn_memo::DfpnTable>) -> Self {
+        self.dfpn_oracle = Some(oracle);
+        self
     }
 
     /// Sets the transposition table to a fixed-size table of `mb` megabytes.
@@ -413,6 +423,7 @@ impl Position {
             killers: std::cell::RefCell::new(KillerTable::new()),
             move_bufs: new_move_bufs(),
             score_bufs: new_score_bufs(),
+            dfpn_oracle: self.dfpn_oracle.as_ref().map(Arc::clone),
             memo_mb: self.memo_mb,
             forced: self.forced,
             root_profile: std::cell::RefCell::new(Vec::new()),
@@ -518,12 +529,28 @@ impl Position {
             count += 1;
         });
 
+        // DFPN oracle: promote the proven move to the very front.
+        let mut dfpn_front = 0usize;
+        if let Some(ref oracle) = self.dfpn_oracle {
+            for i in 0..count {
+                let mut child = board.clone();
+                child.play_unchecked(out[i]);
+                if let Some(e) = oracle.get(child.hash()) {
+                    if e.pn == 0 {
+                        out[dfpn_front..=i].rotate_right(1);
+                        dfpn_front += 1;
+                        break; // one proof move suffices at OR nodes
+                    }
+                }
+            }
+        }
+
         if ply < MAX_KILLER_PLY {
             let (killer_first, killer_second) = {
                 let killers = self.killers.borrow();
                 (killers.first[ply], killers.second[ply])
             };
-            let mut front = 0usize;
+            let mut front = dfpn_front;
             for mv in [killer_first, killer_second].into_iter().flatten() {
                 if let Some(offset) = out[front..count].iter().position(|&m| m == mv) {
                     out[front..=front + offset].rotate_right(1);
@@ -1015,6 +1042,27 @@ impl Position {
         let mb = self.memo_mb.unwrap_or(super::dfpn_memo::default_dfpn_mb());
         let table = super::dfpn_memo::DfpnTable::with_megabytes(mb);
         super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table)
+    }
+
+    /// Runs DFPN to prove a mate exists, then uses the proof as an oracle
+    /// for the iterative-deepening search to find the exact distance.
+    /// Returns `(distance_in_plies, dfpn_nodes, id_nodes)` or `None` if no mate.
+    pub fn mate_distance_with_dfpn(&self) -> Option<(usize, u64, u64)> {
+        let dfpn_mb = self.memo_mb.unwrap_or(super::dfpn_memo::default_dfpn_mb());
+        let table = Arc::new(super::dfpn_memo::DfpnTable::with_megabytes(dfpn_mb));
+        let dfpn_result =
+            super::dfpn::dfpn_search(&self.board, self.board.side_to_move(), &table);
+        if !dfpn_result.proved {
+            return None;
+        }
+        let mut guided = Self::with_board(self.board.clone(), self.max_ply);
+        guided.dfpn_oracle = Some(table);
+        guided.memo_mb = self.memo_mb;
+        guided.forced = self.forced;
+        guided.threads = self.threads;
+        guided.deadline = self.deadline;
+        let distance = guided.mate_distance()?;
+        Some((distance, dfpn_result.nodes, guided.stats().nodes))
     }
 
     /// Like [`Position::mate_distance`] but searches using `cache` instead of allocating
