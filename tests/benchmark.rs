@@ -32,8 +32,8 @@ const FAST: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 11,
         forced: false,
-        nodes: 500_784,
-        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
+        nodes: 1_720_478,
+        note: "counts every eval_node entry at 256 MB",
         budget_secs: 10.0,
     },
     Case {
@@ -41,8 +41,8 @@ const FAST: &[Case] = &[
         fen: "4k3/8/8/8/8/8/8/3RK3 w - - 0 1",
         plies: 15,
         forced: false,
-        nodes: 835_553,
-        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
+        nodes: 1_303_381,
+        note: "counts every eval_node entry at 256 MB",
         budget_secs: 5.0,
     },
 ];
@@ -53,8 +53,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 11,
         forced: false,
-        nodes: 28_730,
-        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
+        nodes: 55_118,
+        note: "counts every eval_node entry at 256 MB",
         budget_secs: 60.0,
     },
     Case {
@@ -62,8 +62,8 @@ const SLOW: &[Case] = &[
         fen: "7q/1p1N3p/1pk1P1pr/1N3p2/1pP5/3p3p/3P1B1K/1bb2B2 w - - 0 1",
         plies: 13,
         forced: false,
-        nodes: 4_892_379,
-        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
+        nodes: 16_189_633,
+        note: "counts every eval_node entry at 256 MB",
         budget_secs: 180.0,
     },
     Case {
@@ -71,8 +71,8 @@ const SLOW: &[Case] = &[
         fen: "1n6/1P2N1pP/2bq4/K6B/8/1r3N1k/p2R2p1/5Qr1 w",
         plies: 31,
         forced: true,
-        nodes: 35_753_623,
-        note: "attacker-killer move ordering at alpha nodes, 2026-12-05 at 256 MB",
+        nodes: 68_964_459,
+        note: "counts every eval_node entry at 256 MB",
         budget_secs: 600.0,
     },
 ];
@@ -213,9 +213,9 @@ fn corpus_111() {
     assert_eq!(solved, slice.len(), "every #1-#4 entry should be solved");
     assert_eq!(slice.len(), 111, "the #1-#4 slice should hold 111 entries");
     assert_eq!(
-        nodes, 1_979_657,
+        nodes, 9_494_990,
         "corpus node total changed. This is deterministic, so a change means the \
          search changed. If that was intended, update this figure and say what changed. \
-         Last change: attacker-killer move ordering at alpha nodes, 2026-12-05."
+         Last change: nodes now counts every eval_node entry."
     );
 }
