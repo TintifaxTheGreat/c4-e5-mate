@@ -782,14 +782,26 @@ impl Position {
             self.aborted.set(true);
             return None;
         }
+        if remaining == 0 {
+            if board.checkers().is_empty() {
+                return None;
+            }
+            return match board.status() {
+                GameStatus::Won => {
+                    if is_alpha {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+                _ => None,
+            };
+        }
+
         match board.status() {
             GameStatus::Won => return if is_alpha { None } else { Some(0) },
             GameStatus::Drawn => return None,
             GameStatus::Ongoing => {}
-        }
-
-        if remaining == 0 {
-            return None;
         }
 
         let key = board.hash();
@@ -1392,13 +1404,19 @@ fn read_vm_hwm_kb() -> Option<usize> {
 /// attacks the king from its destination); discovered checks are deferred
 /// to a later sort term.
 fn gives_direct_check(mv: Move, board: &Board, att_king: Square, att: Color) -> Option<Piece> {
-    let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
     let piece = mv.promotion.or_else(|| board.piece_on(mv.from))?;
     let checks = match piece {
         Piece::Knight => get_knight_moves(att_king).has(mv.to),
-        Piece::Bishop => get_bishop_moves(att_king, occ_after).has(mv.to),
-        Piece::Rook => get_rook_moves(att_king, occ_after).has(mv.to),
+        Piece::Bishop => {
+            let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
+            get_bishop_moves(att_king, occ_after).has(mv.to)
+        }
+        Piece::Rook => {
+            let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
+            get_rook_moves(att_king, occ_after).has(mv.to)
+        }
         Piece::Queen => {
+            let occ_after = (board.occupied() ^ mv.from.bitboard()) | mv.to.bitboard();
             (get_bishop_moves(att_king, occ_after) | get_rook_moves(att_king, occ_after)).has(mv.to)
         }
         Piece::Pawn => get_pawn_attacks(att_king, att).has(mv.to),
